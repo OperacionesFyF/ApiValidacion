@@ -3,7 +3,6 @@ import os
 import re
 
 def extraer_datos_desde_pdf(texto_plano):
-
     datos = {
         'numero_solicitud': None,
         'cedula': None,
@@ -17,25 +16,35 @@ def extraer_datos_desde_pdf(texto_plano):
         'causal': 'Carga normal'
     }
 
+    # Buscar causal
     if re.search(r'Iniciales\s+sin\s+valor', texto_plano, re.IGNORECASE):
         datos['causal'] = 'Iniciales sin valor'
 
+    # Número de solicitud
     match = re.search(r'No\.?\s*([A-Z0-9]+)', texto_plano)
     if match:
         datos['numero_solicitud'] = match.group(1)
 
+    # Cédula
     match = re.search(r'C\s+(\d{8,12})', texto_plano)
     if match:
         datos['cedula'] = match.group(1)
     else:
-        match = re.search(r'Identificaci\u00f3n\s+(\d{8,12})', texto_plano)
+        match = re.search(r'Identificaci[óo]n\s+(\d{8,12})', texto_plano)
         if match:
             datos['cedula'] = match.group(1)
 
-    match = re.search(r'NIT\s*(\d{9,12})', texto_plano)
+    # NIT - CORREGIDO: busca NIT con o sin letra antes
+    match = re.search(r'NIT\s*[A-Z]?\s*(\d{9,12})', texto_plano)
     if match:
         datos['nit_aportante'] = match.group(1)
+    else:
+        # Buscar en el texto "N 900532504" o "NIT 900532504"
+        match = re.search(r'(?:NIT|N)\s*(\d{9,12})', texto_plano, re.IGNORECASE)
+        if match:
+            datos['nit_aportante'] = match.group(1)
 
+    # Fechas
     fechas = re.findall(r'(\d{2}/\d{2}/\d{4})', texto_plano)
     if len(fechas) >= 3:
         def convertir_fecha(fecha_str):
@@ -43,29 +52,36 @@ def extraer_datos_desde_pdf(texto_plano):
             return f"{anio}-{mes}-{dia}"
         
         datos['fecha_inicio'] = convertir_fecha(fechas[1]) 
-        datos['fecha_fin'] = convertir_fecha(fechas[2])   
+        datos['fecha_fin'] = convertir_fecha(fechas[2])
 
-    match = re.search(r'D\u00edas Totales\s+(\d+)', texto_plano)
+    # Días
+    match = re.search(r'D[ií]as Totales\s+(\d+)', texto_plano)
     if match:
         datos['dias_totales'] = int(match.group(1))
     
-    match = re.search(r'D\u00edas a Pagar\s+(\d+)', texto_plano)
+    match = re.search(r'D[ií]as a Pagar\s+(\d+)', texto_plano)
     if match:
         datos['dias_pagar'] = int(match.group(1))
     else:
         if datos['causal'] == 'Iniciales sin valor':
             datos['dias_pagar'] = 0
 
+    # Número EPS - CORREGIDO: busca en todo el texto
     match = re.search(r'Contacto\s*(\d+)', texto_plano)
     if match:
         datos['numero_eps'] = match.group(1)
+    else:
+        # Buscar número de contacto en el texto
+        match = re.search(r'(\d{10,12})', texto_plano)
+        if match and len(match.group(1)) >= 10:
+            datos['numero_eps'] = match.group(1)
 
     return datos
 
 
 pdfs = [
-    r"C:\Users\CAREN\Desktop\ocr\PrestacionesCartaSolicitud-1140876967-06072026040902.pdf",
-    r"C:\Users\CAREN\Desktop\ocr\PrestacionesP17257034-1140876967.pdf"
+    r"C:\Users\dell\Downloads\PrestacionesCartaSolicitud-1140876967-06072026040902.pdf",
+    r"C:\Users\dell\Downloads\PrestacionesP17257034-1140876967.pdf"
 ]
 
 for pdf_path in pdfs:
@@ -108,6 +124,7 @@ for pdf_path in pdfs:
             print(f"    @causal              = '{datos['causal']}';")
 
     except Exception as e:
+
         print(f" Error: {e}")
 
 print("\nProcesamiento completado.")
