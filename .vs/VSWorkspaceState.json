@@ -1,0 +1,11 @@
+{
+  "ExpandedNodes": [
+    "",
+    "\\app",
+    "\\app\\routers",
+    "\\app\\services",
+    "\\utils"
+  ],
+  "SelectedNode": "\\utils\\pdf_extractor.py",
+  "PreviewInSolutionExplorer": false
+}
