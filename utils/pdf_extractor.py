@@ -64,18 +64,13 @@ def extraer_datos_desde_pdf(texto_plano: str, eps: str = 'SALUD TOTAL') -> Incap
             datos.dias_pagar = int(match.group(1))
         elif datos.iniciales_sin_valor:
             datos.dias_pagar = 0
-        
-        # Número EPS
         match = re.search(r'Contacto\s*(\d+)', texto_plano)
         if match:
             datos.numero_eps = match.group(1)
         else:
-            # Para Salud Total, NO usar la cédula como número EPS
             pass
     
-    # ============================================
-    # LÓGICA GENÉRICA PARA OTRAS EPS
-    # ============================================
+
     else:
         # Extraer causal
         if re.search(r'Iniciales\s+sin\s+valor', texto_plano, re.IGNORECASE):

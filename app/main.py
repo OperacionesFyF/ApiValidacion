@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routers import incapacidad  # ✅ Correcto
+from app.routers import incapacidad 
 
 app = FastAPI(
     title="API Gestión Incapacidades",
