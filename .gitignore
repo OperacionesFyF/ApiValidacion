@@ -36,6 +36,8 @@ ENV/
 
 # Documentos
 *.pdf
-*.docx.vs/
+*.docx
+
+# Visual Studio
 .vs/
 *.lnk
