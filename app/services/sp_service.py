@@ -59,6 +59,7 @@ class IncapacidadService:
                     @numero_eps = %s,
                     @eps = %s,
                     @causal = %s,
+                    @valor_pagado = %s,          -- NUEVO PARÁMETRO
                     @mensaje_salida = @mensaje_out OUTPUT,
                     @id_registro = @id_out OUTPUT;
 
@@ -73,7 +74,8 @@ class IncapacidadService:
                 datos.dias_totales,
                 datos.numero_eps,
                 datos.eps,
-                datos.causal
+                datos.causal,
+                datos.valor_pagado            # NUEVO VALOR ENVIADO
             ))
 
             # Si el SP devuelve otros resultados, nos quedamos con el último SELECT

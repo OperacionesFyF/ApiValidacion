@@ -3,12 +3,27 @@ from app.models import IncapacidadData
 
 def extraer_datos_desde_pdf(texto_plano: str, eps: str = 'SALUD TOTAL') -> IncapacidadData:
 
-
     datos = IncapacidadData()
     datos.eps = eps
     
     eps_upper = eps.upper()
-    
+
+    # ============================================
+    # EXTRACCIÓN DEL VALOR AUTORIZADO / PAGADO (APLICA PARA TODAS)
+    # ============================================
+    # Busca "Valor Autorizado" o "Valor Pagado" seguido de números, puntos y comas
+    match_valor = re.search(r'Valor\s+(?:Autorizado|Pagado)\s*\$?\s*([\d\.,]+)', texto_plano, re.IGNORECASE)
+    if match_valor:
+        valor_texto = match_valor.group(1)
+        # Limpiar el texto: quitamos puntos y comas
+        valor_limpio = re.sub(r'[^\d]', '', valor_texto)
+        
+        # Si el valor termina en "00" (ej: 5835400), dividimos por 100 para quitar los centavos
+        if valor_limpio.endswith('00'):
+            datos.valor_pagado = int(valor_limpio[:-2])
+        else:
+            datos.valor_pagado = int(valor_limpio)
+
     # ============================================
     # LÓGICA ESPECÍFICA PARA SALUD TOTAL
     # ============================================

@@ -14,6 +14,7 @@ class IncapacidadData(BaseModel):
     eps: Optional[str] = 'SALUD TOTAL'
     causal: Optional[str] = None
     iniciales_sin_valor: Optional[bool] = False
+    valor_pagado: Optional[int] = 0  # <--- NUEVO CAMPO AGREGADO
 
     @validator('cedula')
     def validate_cedula(cls, v):
@@ -34,6 +35,12 @@ class IncapacidadData(BaseModel):
     def validate_dias(cls, v):
         if v is not None and v < 0:
             raise ValueError('Los días no pueden ser negativos')
+        return v
+        
+    @validator('valor_pagado')
+    def validate_valor_pagado(cls, v):
+        if v is not None and v < 0:
+            raise ValueError('El valor pagado no puede ser negativo')
         return v
 
 class ProcesamientoResponse(BaseModel):
