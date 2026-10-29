@@ -1,130 +1,78 @@
-from app.database import get_db_connection
-from app.models import IncapacidadData
+from app.models import ResultadoPDF
 
 
-class IncapacidadService:
-    """Servicio para manejar la lógica de negocio de incapacidades"""
+def procesar_pdf_bytes(
+    self,
+    pdf_bytes: bytes,
+    nombre_archivo: str,
+    eps: str = "SALUD TOTAL",
+) -> ResultadoPDF:
 
-    def verificar_duplicado(self, numero_solicitud: str) -> bool:
-        """Verifica si ya existe un registro con ese número de solicitud"""
-        conn = get_db_connection()
-        cursor = conn.cursor()
+    resultado = ResultadoPDF(archivo=nombre_archivo)
 
-        try:
-            cursor.execute("""
-                SELECT COUNT(*)
-                FROM VALIDACION_CORREO_SISTEMA
-                WHERE NumeroSolicitud = %s
-            """, (numero_solicitud,))
+    try:
+        # 1. Extraer texto
+        from io import BytesIO
+        from pypdf import PdfReader
+        reader = PdfReader(BytesIO(pdf_bytes))
+        texto = ""
+        for page in reader.pages:
+            texto += page.extract_text() or ""
 
-            count = cursor.fetchone()[0]
-            return count > 0
+        # 2. Parsear
+        from app.parser import extraer_datos_desde_pdf
+        datos = extraer_datos_desde_pdf(texto, eps=eps)
 
-        except Exception as e:
-            raise Exception(f"Error verificando duplicado: {str(e)}") from e
+        resultado.numero_solicitud = datos.numero_solicitud
+        resultado.cedula = datos.cedula
+        resultado.nit_aportante = datos.nit_aportante
+        resultado.fecha_inicio = datos.fecha_inicio
+        resultado.fecha_fin = datos.fecha_fin
+        resultado.dias_pagar = datos.dias_pagar
+        resultado.dias_totales = datos.dias_totales
+        resultado.eps = datos.eps
+        resultado.causal = datos.causal
+        resultado.valor_pagado = datos.valor_pagado
 
-        finally:
-            cursor.close()
-            conn.close()
+        # 3. Validar
+        self.validar_datos(datos)
 
-    def ejecutar_sp(self, datos: IncapacidadData) -> dict:
-        """Ejecuta el procedimiento almacenado sp_gestionar_incapacidad"""
-        # Verificar duplicado antes de abrir la conexión principal
-        if datos.numero_solicitud:
-            if self.verificar_duplicado(datos.numero_solicitud):
-                return {
-                    'id_registro': None,
-                    'mensaje': f"El número de solicitud {datos.numero_solicitud} ya fue procesado anteriormente"
-                }
+        # 4. Ejecutar SP
+        sp = self.ejecutar_sp(datos)
+        resultado.id_registro = sp['id_registro']
+        resultado.mensaje = sp['mensaje']
+        resultado.estado_carga = sp['estado_carga']
+        resultado.no_radicacion_encontrado = sp['no_radicacion_encontrado']
+        resultado.id_incapacidad_encontrada = sp['id_incapacidad_encontrada']
+        resultado.es_prorroga = sp['es_prorroga']
 
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        try:
-            mensaje_salida = None
-            id_registro = None
-
-            cursor.execute("""
-                DECLARE @mensaje_out VARCHAR(200);
-                DECLARE @id_out INT;
-
-                EXEC dbo.sp_gestionar_incapacidad
-                    @numero_solicitud = %s,
-                    @cedula = %s,
-                    @nit_aportante = %s,
-                    @fecha_inicio = %s,
-                    @fecha_fin = %s,
-                    @dias_pagar = %s,
-                    @dias_totales = %s,
-                    @numero_eps = %s,
-                    @eps = %s,
-                    @causal = %s,
-                    @valor_pagado = %s,          -- NUEVO PARÁMETRO
-                    @mensaje_salida = @mensaje_out OUTPUT,
-                    @id_registro = @id_out OUTPUT;
-
-                SELECT @mensaje_out AS mensaje_salida, @id_out AS id_registro;
-            """, (
-                datos.numero_solicitud,
-                datos.cedula,
-                datos.nit_aportante,
-                datos.fecha_inicio,
-                datos.fecha_fin,
-                datos.dias_pagar,
-                datos.dias_totales,
-                datos.numero_eps,
-                datos.eps,
-                datos.causal,
-                datos.valor_pagado            # NUEVO VALOR ENVIADO
-            ))
-
-            # Si el SP devuelve otros resultados, nos quedamos con el último SELECT
-            row = None
-            while True:
-                if cursor.description:
-                    row = cursor.fetchone()
-                if not cursor.nextset():
-                    break
-
-            if row:
-                mensaje_salida = row[0]
-                id_registro = row[1]
-
-            conn.commit()
-
-            return {
-                'id_registro': id_registro,
-                'mensaje': mensaje_salida
-            }
-
-        except Exception as e:
-            conn.rollback()
-            raise Exception(f"Error ejecutando procedimiento almacenado: {str(e)}") from e
-
-        finally:
-            cursor.close()
-            conn.close()
-
-    def validar_datos(self, datos: IncapacidadData) -> None:
-        """Validaciones de negocio antes de insertar"""
-        if not datos.cedula:
-            raise ValueError("La cédula es obligatoria")
-
-        if not datos.nit_aportante:
-            raise ValueError("El NIT del aportante es obligatorio")
-
-        if datos.dias_pagar < 0 or datos.dias_totales < 0:
-            raise ValueError("Los días no pueden ser negativos")
-
-        # Validación de fechas
-        if datos.fecha_inicio and datos.fecha_fin:
-            from datetime import datetime
+        # 5. Adjuntar PDF en Azure si hay NO_RADICACION
+        if sp['no_radicacion_encontrado'] and datos.nit_aportante and datos.cedula:
             try:
-                fecha_inicio = datetime.strptime(datos.fecha_inicio, '%Y-%m-%d')
-                fecha_fin = datetime.strptime(datos.fecha_fin, '%Y-%m-%d')
-            except ValueError:
-                # Si hay error al convertir, no validar
-                return
+                nit = datos.nit_aportante
+                cedula = datos.cedula
+                nombre_pdf_rad = f"{sp['no_radicacion_encontrado']}.pdf"
 
-            if fecha_inicio > fecha_fin:
-                raise ValueError("La fecha de inicio no puede ser mayor a la fecha fin")
+                if not self.azure.existe_pdf(nit, cedula, nombre_pdf_rad):
+                    resultado.error_adjuntado = "PDF de la radicación no existe en Azure"
+                else:
+                    pdf_actual = self.azure.descargar_pdf(nit, cedula, nombre_pdf_rad)
+                    url = self.azure.fusionar_y_subir(
+                        nit=nit,
+                        cedula=cedula,
+                        pdf_principal=pdf_actual,
+                        nombre_pdf_destino=nombre_pdf_rad,
+                        pdf_anterior=pdf_bytes,
+                    )
+                    resultado.pdf_adjuntado = True
+                    resultado.url_azure = url
+            except Exception as e_adj:
+                resultado.error_adjuntado = f"Error adjuntando PDF: {e_adj}"
+
+        resultado.exito = True
+        return resultado
+
+    except Exception as e:
+        resultado.error = str(e)
+        resultado.exito = False
+        return resultado
