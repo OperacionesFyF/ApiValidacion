@@ -102,7 +102,6 @@ class AzureService:
         return self._subir_bytes(
             nit, cedula, nombre_archivo, contenido, content_type
         )
-
     def _subir_bytes(
         self, nit: str, cedula: str, nombre: str, contenido: bytes, content_type: str
     ) -> str:

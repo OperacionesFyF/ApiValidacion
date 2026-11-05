@@ -2,6 +2,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.routers import incapacidad, quala
 
+# Importamos la función de verificación de OCR desde el router de quala
+from app.routers.quala import verificar_ocr
+
 app = FastAPI(
     title="API Gestión Incapacidades",
     description="API para procesar PDFs de incapacidad y ejecutar el SP sp_gestionar_incapacidad",
@@ -20,6 +23,11 @@ app.add_middleware(
 # Incluir routers
 app.include_router(incapacidad.router)
 app.include_router(quala.router)
+
+# Verificar OCR al arrancar el servicio (Paso 4)
+@app.on_event("startup")
+def _startup():
+    verificar_ocr()
 
 
 @app.get("/")
