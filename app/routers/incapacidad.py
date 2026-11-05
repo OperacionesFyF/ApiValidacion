@@ -2,7 +2,7 @@ from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 from typing import List
 
 from app.models import ResultadoLote, ResultadoPDF
-from app.services import IncapacidadService
+from app.services.procesador import ProcesadorIncapacidades
 
 router = APIRouter(prefix="/incapacidad", tags=["Incapacidad"])
 
@@ -25,7 +25,8 @@ async def procesar_pdf(
     if len(archivos) > 2:
         raise HTTPException(status_code=400, detail="Solo se permiten máximo 2 PDFs por solicitud")
 
-    servicio = IncapacidadService()
+    servicio = ProcesadorIncapacidades()
+
     resultados: List[ResultadoPDF] = []
 
     for archivo in archivos:
@@ -51,11 +52,11 @@ async def procesar_pdf(
                 ))
                 continue
 
-            r = servicio.procesar_pdf_bytes(
-                pdf_bytes=contenido,
-                nombre_archivo=nombre,
-                eps=eps,
-            )
+            r = servicio.procesar_archivo_bytes(
+    archivo_bytes=contenido,
+    nombre_archivo=nombre,
+    eps=eps,
+)
             resultados.append(r)
 
         except Exception as e:

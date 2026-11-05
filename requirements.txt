@@ -5,3 +5,8 @@ pydantic>=2.11.0b1
 pymssql
 python-dotenv==1.0.1
 python-multipart==0.0.19
+pypdf
+azure-storage-blob
+anthropic
+pillow
+cryptography
