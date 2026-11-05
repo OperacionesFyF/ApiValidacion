@@ -1,74 +1,90 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Form
-from app.models import IncapacidadData, ProcesamientoResponse
-from app.services.sp_service import IncapacidadService
-from utils.pdf_extractor import extraer_datos_desde_pdf
-import pdfplumber
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException
+from typing import List
 
-router = APIRouter(
-    prefix="/incapacidad",
-    tags=["incapacidad"]
-)
+from app.models import ResultadoLote, ResultadoPDF
+from app.services.procesador import ProcesadorIncapacidades
 
-service = IncapacidadService()
+router = APIRouter(prefix="/incapacidad", tags=["Incapacidad"])
 
-@router.post("/procesar-pdf", response_model=ProcesamientoResponse)
+
+@router.post("/procesar-pdf", response_model=ResultadoLote)
 async def procesar_pdf(
-    archivo: UploadFile = File(...),
-    eps: str = Form('SALUD TOTAL')
+    archivos: List[UploadFile] = File(..., description="Uno o dos PDFs de incapacidad"),
+    eps: str = Form("SALUD TOTAL"),
 ):
-    """Procesa un PDF de incapacidad y extrae los datos"""
-    try:
-        # Procesar PDF
-        with pdfplumber.open(archivo.file) as pdf:
-            texto_completo = ""
-            for page in pdf.pages:
-                text = page.extract_text()
-                if text:
-                    texto_completo += text + "\n"
-                
-                tables = page.extract_tables()
-                if tables:
-                    for table in tables:
-                        for row in table:
-                            texto_completo += " ".join([str(cell) for cell in row if cell]) + "\n"
-        
-        if not texto_completo.strip():
-            return ProcesamientoResponse(
+    """
+    Procesa 1 o 2 PDFs de incapacidad.
+    - Extrae datos del PDF
+    - Ejecuta sp_gestionar_incapacidad
+    - Si encuentra NO_RADICACION, fusiona el PDF con el existente en Azure
+    """
+    # Validaciones de entrada
+    if not archivos:
+        raise HTTPException(status_code=400, detail="Debe enviar al menos un PDF")
+
+    if len(archivos) > 2:
+        raise HTTPException(status_code=400, detail="Solo se permiten máximo 2 PDFs por solicitud")
+
+    servicio = ProcesadorIncapacidades()
+
+    resultados: List[ResultadoPDF] = []
+
+    for archivo in archivos:
+        nombre = archivo.filename or "sin_nombre"
+
+        # Validar extensión
+        if not nombre.lower().endswith(".pdf"):
+            resultados.append(ResultadoPDF(
+                archivo=nombre,
                 exito=False,
-                mensaje="No se pudo extraer texto del PDF",
-                error="PDF vacío o sin texto extraíble"
-            )
-        
-        # Extraer datos estructurados
-        datos = extraer_datos_desde_pdf(texto_completo, eps)
-        
-        # Validar datos
-        service.validar_datos(datos)
-        
-        # Ejecutar procedimiento almacenado
-        resultado = service.ejecutar_sp(datos)
-        
-        # Extraer el id_registro y mensaje del diccionario
-        id_registro = resultado.get('id_registro') if isinstance(resultado, dict) else None
-        mensaje_sp = resultado.get('mensaje') if isinstance(resultado, dict) else str(resultado)
-        
-        # Si ya existe duplicado, retornar mensaje
-        if id_registro is None:
-            return ProcesamientoResponse(
+                error="El archivo no es un PDF",
+            ))
+            continue
+
+        try:
+            contenido = await archivo.read()
+
+            if not contenido:
+                resultados.append(ResultadoPDF(
+                    archivo=nombre,
+                    exito=False,
+                    error="El archivo PDF está vacío",
+                ))
+                continue
+
+            r = servicio.procesar_archivo_bytes(
+    archivo_bytes=contenido,
+    nombre_archivo=nombre,
+    eps=eps,
+)
+            resultados.append(r)
+
+        except Exception as e:
+            resultados.append(ResultadoPDF(
+                archivo=nombre,
                 exito=False,
-                mensaje=mensaje_sp or 'El registro ya existe',
-                datos_extraidos=datos,
-                id_registro=None
-            )
-        
-        return ProcesamientoResponse(
-            exito=True,
-            mensaje=f"PDF procesado exitosamente: {mensaje_sp}",
-            datos_extraidos=datos,
-            id_registro=id_registro
-        )
-        
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error interno: {str(e)}")
+                error=str(e),
+            ))
+        finally:
+            # Liberar el buffer del archivo
+            try:
+                await archivo.close()
+            except Exception:
+                pass
+
+    exitosos = sum(1 for r in resultados if r.exito)
+    errores = len(resultados) - exitosos
+    pdfs_adjuntados = sum(1 for r in resultados if r.pdf_adjuntado)
+
+    return ResultadoLote(
+        total=len(resultados),
+        exitosos=exitosos,
+        errores=errores,
+        pdfs_adjuntados=pdfs_adjuntados,
+        resultados=resultados,
+        mensaje_general=(
+            f"Procesados {len(resultados)} PDF(s): "
+            f"{exitosos} OK, {errores} con error, "
+            f"{pdfs_adjuntados} adjuntado(s) en Azure"
+        ),
+    )
