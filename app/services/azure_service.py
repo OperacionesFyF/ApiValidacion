@@ -1,6 +1,12 @@
 import os
+from pathlib import Path
+from dotenv import load_dotenv
 from typing import Optional
 from azure.storage.blob import BlobServiceClient, ContentSettings
+
+# Cargar el archivo .env que está en la raíz del proyecto
+# (Sube 3 niveles desde app/services/azure_service.py hasta la raíz)
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 
 class AzureService:
@@ -12,15 +18,17 @@ class AzureService:
 
     def __init__(self):
         self.connection_string = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
-        if not self.connection_string:
-            raise ValueError(
-                "Falta la variable de entorno AZURE_STORAGE_CONNECTION_STRING"
-            )
         self.container = os.getenv("AZURE_CONTAINER", "soportes")
-        self.client = BlobServiceClient.from_connection_string(
-            self.connection_string
-        )
-        self.container_client = self.client.get_container_client(self.container)
+        
+        # Validación segura: Si no hay conexión, no tumbamos la API.
+        if not self.connection_string:
+            print("⚠️ ADVERTENCIA: Falta la variable AZURE_STORAGE_CONNECTION_STRING en el .env")
+            print("⚠️ Los archivos NO se subirán a Azure, pero la API seguirá funcionando para extraer datos.")
+            self.client = None
+            self.container_client = None
+        else:
+            self.client = BlobServiceClient.from_connection_string(self.connection_string)
+            self.container_client = self.client.get_container_client(self.container)
 
     # --------------------------------------------------------
     # Helpers de ruta
@@ -29,6 +37,8 @@ class AzureService:
         return f"PROCESOS_RADICACION/{nit}/{cedula}/{nombre}"
 
     def existe_pdf(self, nit: str, cedula: str, nombre: str) -> bool:
+        if self.container_client is None:
+            return False
         try:
             blob = self.container_client.get_blob_client(
                 self._ruta(nit, cedula, nombre)
@@ -38,6 +48,8 @@ class AzureService:
             return False
 
     def descargar_pdf(self, nit: str, cedula: str, nombre: str) -> bytes:
+        if self.container_client is None:
+            raise ValueError("Azure no está configurado.")
         blob = self.container_client.get_blob_client(
             self._ruta(nit, cedula, nombre)
         )
@@ -52,6 +64,9 @@ class AzureService:
         pdf_anterior: bytes,
     ) -> str:
         """Fusiona dos PDFs y sube el resultado. Devuelve la URL."""
+        if self.container_client is None:
+            return ""
+            
         try:
             from io import BytesIO
             from pypdf import PdfWriter, PdfReader
@@ -87,6 +102,9 @@ class AzureService:
         contenido: bytes,
     ) -> str:
         """Sube un archivo tal cual (imagen, pdf, etc.) como soporte."""
+        if self.container_client is None:
+            return ""
+
         extension = nombre_archivo.lower().rsplit(".", 1)[-1]
         content_types = {
             "pdf": "application/pdf",
@@ -102,9 +120,13 @@ class AzureService:
         return self._subir_bytes(
             nit, cedula, nombre_archivo, contenido, content_type
         )
+
     def _subir_bytes(
         self, nit: str, cedula: str, nombre: str, contenido: bytes, content_type: str
     ) -> str:
+        if self.container_client is None:
+            return ""
+
         ruta = self._ruta(nit, cedula, nombre)
         blob = self.container_client.get_blob_client(ruta)
         blob.upload_blob(

@@ -117,39 +117,58 @@ def extraer_datos_desde_pdf(texto_plano: str, eps: str = "QUALA") -> Incapacidad
         if match_dx:
             datos.diagnostico = match_dx.group(1).upper()
 
-    # ============================================================
-    # LÓGICA SALUD TOTAL
-    # ============================================================
+
     elif eps_upper == "SALUD TOTAL":
+        # Número de solicitud (evitando capturar la palabra "DATOS")
         match = re.search(r"No\.?\s*([A-Z0-9]+)", texto_plano)
-        if match:
+        if match and match.group(1).upper() not in ["DATOS", "DEL", "DE"]:
             datos.numero_solicitud = match.group(1)
 
+        # Cédula
         match = re.search(r"C\s+(\d{8,12})", texto_plano)
         if not match:
             match = re.search(r"Identificaci[óo]n\s+(\d{8,12})", texto_plano)
         if match:
             datos.cedula = match.group(1)
 
+        # NIT (AQUÍ ESTÁ LA CORRECCIÓN)
+        # 1. Intentar con la palabra "NIT"
         match = re.search(r"NIT\s*[A-Z]?\s*(\d{9,12})", texto_plano, re.IGNORECASE)
         if match:
             datos.nit_aportante = match.group(1)
+        else:
+            # 2. Si no hay "NIT", buscar el patrón "N 900532504" (letra N sola)
+            match = re.search(r"\bN\s+(\d{9,12})", texto_plano)
+            if match:
+                datos.nit_aportante = match.group(1)
+            else:
+                # 3. Buscar cualquier número que parezca un NIT (9 a 12 dígitos)
+                match = re.search(r"\b(\d{9,12})\b", texto_plano)
+                if match:
+                    datos.nit_aportante = match.group(1)
 
+        # Fechas (El PDF tiene las fechas en formato DD/MM/YYYY)
         fechas = re.findall(r"(\d{2}/\d{2}/\d{4})", texto_plano)
         if len(fechas) >= 3:
             datos.fecha_inicio = _normalizar_fecha(fechas[1])
             datos.fecha_fin = _normalizar_fecha(fechas[2])
+        elif len(fechas) >= 2:
+            datos.fecha_inicio = _normalizar_fecha(fechas[0])
+            datos.fecha_fin = _normalizar_fecha(fechas[1])
 
+        # Días Totales
         match = re.search(r"D[ií]as\s+Totales\s+(\d+)", texto_plano)
         if match:
             datos.dias_totales = int(match.group(1))
 
+        # Días a Pagar
         match = re.search(r"D[ií]as\s+a\s+Pagar\s+(\d+)", texto_plano)
         if match:
             datos.dias_pagar = int(match.group(1))
         elif datos.iniciales_sin_valor:
             datos.dias_pagar = 0
 
+        # Número EPS (Contacto)
         match = re.search(r"Contacto\s*(\d+)", texto_plano)
         if match:
             datos.numero_eps = match.group(1)
