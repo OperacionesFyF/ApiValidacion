@@ -75,7 +75,7 @@ class ResultadoPDF(BaseModel):
     mensaje: Optional[str] = None
     estado_carga: Optional[str] = None
     no_radicacion_encontrado: Optional[str] = None
-    id_incapacidad_encontrada: Optional[int] = None
+    id_incapacidad_encontrada: Optional[Any] = None
     es_prorroga: bool = False
 
     pdf_adjuntado: bool = False
