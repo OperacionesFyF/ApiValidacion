@@ -9,14 +9,13 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 class SPService:
     def __init__(self):
-        # Leer variables de entorno para la conexión
         self.server = os.getenv("DB_SERVER")
         self.database = os.getenv("DB_DATABASE")
         self.username = os.getenv("DB_USERNAME")
         self.password = os.getenv("DB_PASSWORD")
         
         if not all([self.server, self.database, self.username, self.password]):
-            raise ValueError("Faltan variables de entorno para la conexión a SQL Server (DB_SERVER, DB_DATABASE, DB_USERNAME, DB_PASSWORD)")
+            raise ValueError("Faltan variables de entorno para la conexión a SQL Server")
 
     def _get_connection(self):
         return pymssql.connect(
@@ -25,7 +24,7 @@ class SPService:
             password=self.password,
             database=self.database,
             login_timeout=30,
-            autocommit=True # Importante para que los INSERT se guarden
+            autocommit=True
         )
 
     def ejecutar_sp(self, datos) -> Dict[str, Any]:
@@ -35,8 +34,7 @@ class SPService:
         try:
             with self._get_connection() as conn:
                 with conn.cursor(as_dict=True) as cursor:
-                    # Llamada al SP con los parámetros que espera
-                    # Nota: Los OUTPUT se manejan como variables locales en Python
+                    # 1. Llamada al SP
                     cursor.execute(
                         """
                         DECLARE @mensaje_salida VARCHAR(200), @id_registro INT;
@@ -55,10 +53,6 @@ class SPService:
                             @valor_pagado = %s,
                             @mensaje_salida = @mensaje_salida OUTPUT,
                             @id_registro = @id_registro OUTPUT;
-                            
-                        SELECT 
-                            @mensaje_salida AS mensaje_salida,
-                            @id_registro AS id_registro;
                         """,
                         (
                             datos.numero_solicitud or "",
@@ -75,11 +69,10 @@ class SPService:
                         )
                     )
                     
-                    # El SP original devuelve un SELECT con todas las variables.
-                    # Python recibe eso en el siguiente fetchone()
+                    # 2. Capturamos el SELECT final que hace el SP
                     row = cursor.fetchone()
                     
-                    # Si el SP devuelve más de un result set, nos aseguramos de leer el último
+                    # Si hay más result sets, avanzamos hasta el que tiene los datos
                     while cursor.nextset():
                         row = cursor.fetchone()
 
@@ -93,19 +86,31 @@ class SPService:
                             "es_prorroga": False
                         }
 
-                    # Mapear los resultados del SP a las claves que espera tu ProcesadorIncapacidades
+                    # 3. Mapeo de la respuesta
+                    id_reg = row.get("id_registro")
+                    no_rad = row.get("no_radicacion_encontrado")
+
+                    # 🔥 RESPALDO: Si el SP no trae el radicado, consultamos la BD directo
+                    if not no_rad and id_reg:
+                        cursor.execute(
+                            "SELECT NO_RADICACION FROM VALIDACION_CORREO_SISTEMA WHERE ID = %s", 
+                            (id_reg,)
+                        )
+                        fallback_row = cursor.fetchone()
+                        if fallback_row and fallback_row.get("NO_RADICACION"):
+                            no_rad = str(fallback_row["NO_RADICACION"]).strip()
+
                     return {
-                        "id_registro": row.get("id_registro"),
+                        "id_registro": id_reg,
                         "mensaje": row.get("mensaje_salida", "Sin mensaje"),
                         "estado_carga": row.get("estado_carga"),
-                        "no_radicacion_encontrado": row.get("no_radicacion_encontrado"),
+                        "no_radicacion_encontrado": no_rad,
                         "id_incapacidad_encontrada": row.get("id_incapacidad_encontrada"),
                         "es_prorroga": bool(row.get("prorroga_exacta") or row.get("prorroga_no_exacta"))
                     }
 
         except Exception as e:
             print(f"Error ejecutando SP: {e}")
-            # Fallback en caso de error para no tumbar la API
             return {
                 "id_registro": None,
                 "mensaje": f"Error en BD: {str(e)}",

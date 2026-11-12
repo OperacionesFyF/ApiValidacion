@@ -1,59 +1,68 @@
 import os
+from io import BytesIO
 from pathlib import Path
 from dotenv import load_dotenv
-from typing import Optional
-from azure.storage.blob import BlobServiceClient, ContentSettings
+from azure.storage.fileshare import ShareServiceClient, ContentSettings
+from azure.core.exceptions import ResourceNotFoundError, ResourceExistsError
 
 # Cargar el archivo .env que está en la raíz del proyecto
-# (Sube 3 niveles desde app/services/azure_service.py hasta la raíz)
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 
 class AzureService:
     """
-    Servicio Azure para adjuntar/descargar archivos de incapacidad.
-    La cadena de conexión SOLO se lee de la variable de entorno
-    AZURE_STORAGE_CONNECTION_STRING (nunca se escribe en el código).
+    Servicio Azure (File Share) para adjuntar/descargar archivos de incapacidad.
+    Estructura: share 'soportes' -> NIT -> Cédula -> archivo
     """
 
     def __init__(self):
         self.connection_string = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
-        self.container = os.getenv("AZURE_CONTAINER", "soportes")
-        
-        # Validación segura: Si no hay conexión, no tumbamos la API.
+        # Nombre del recurso compartido (File Share), no del contenedor Blob
+        self.share_name = os.getenv("AZURE_CONTAINER", "soportes")
+
         if not self.connection_string:
-            print("⚠️ ADVERTENCIA: Falta la variable AZURE_STORAGE_CONNECTION_STRING en el .env")
-            print("⚠️ Los archivos NO se subirán a Azure, pero la API seguirá funcionando para extraer datos.")
+            print(" ADVERTENCIA: Falta la variable AZURE_STORAGE_CONNECTION_STRING en el .env")
             self.client = None
-            self.container_client = None
+            self.share = None
         else:
-            self.client = BlobServiceClient.from_connection_string(self.connection_string)
-            self.container_client = self.client.get_container_client(self.container)
+            self.client = ShareServiceClient.from_connection_string(self.connection_string)
+            self.share = self.client.get_share_client(self.share_name)
 
     # --------------------------------------------------------
     # Helpers de ruta
     # --------------------------------------------------------
     def _ruta(self, nit: str, cedula: str, nombre: str) -> str:
-        return f"PROCESOS_RADICACION/{nit}/{cedula}/{nombre}"
+        # Raíz del share -> NIT -> Cédula -> Archivo
+        return f"{nit}/{cedula}/{nombre}"
 
+    def _asegurar_directorios(self, nit: str, cedula: str):
+        """En File Share las carpetas deben existir antes de subir el archivo."""
+        for ruta in (nit, f"{nit}/{cedula}"):
+            try:
+                self.share.get_directory_client(ruta).create_directory()
+            except ResourceExistsError:
+                pass
+
+    # --------------------------------------------------------
+    # Operaciones
+    # --------------------------------------------------------
     def existe_pdf(self, nit: str, cedula: str, nombre: str) -> bool:
-        if self.container_client is None:
+        if self.share is None:
             return False
         try:
-            blob = self.container_client.get_blob_client(
+            self.share.get_file_client(
                 self._ruta(nit, cedula, nombre)
-            )
-            return blob.exists()
-        except Exception:
+            ).get_file_properties()
+            return True
+        except ResourceNotFoundError:
             return False
+        # Cualquier otro error (credenciales, red) se propaga y no se oculta
 
     def descargar_pdf(self, nit: str, cedula: str, nombre: str) -> bytes:
-        if self.container_client is None:
+        if self.share is None:
             raise ValueError("Azure no está configurado.")
-        blob = self.container_client.get_blob_client(
-            self._ruta(nit, cedula, nombre)
-        )
-        return blob.download_blob().readall()
+        file_client = self.share.get_file_client(self._ruta(nit, cedula, nombre))
+        return file_client.download_file().readall()
 
     def fusionar_y_subir(
         self,
@@ -64,24 +73,20 @@ class AzureService:
         pdf_anterior: bytes,
     ) -> str:
         """Fusiona dos PDFs y sube el resultado. Devuelve la URL."""
-        if self.container_client is None:
+        if self.share is None:
             return ""
-            
+
         try:
-            from io import BytesIO
             from pypdf import PdfWriter, PdfReader
 
             writer = PdfWriter()
-            for contenido in (pdf_principal, pdf_anterior):
+       
+            for contenido in (pdf_anterior, pdf_principal):
                 if not contenido:
                     continue
-                try:
-                    reader = PdfReader(BytesIO(contenido))
-                    for page in reader.pages:
-                        writer.add_page(page)
-                except Exception:
-                    # Si no es PDF válido se ignora
-                    continue
+                reader = PdfReader(BytesIO(contenido))
+                for page in reader.pages:
+                    writer.add_page(page)
 
             out = BytesIO()
             writer.write(out)
@@ -102,7 +107,7 @@ class AzureService:
         contenido: bytes,
     ) -> str:
         """Sube un archivo tal cual (imagen, pdf, etc.) como soporte."""
-        if self.container_client is None:
+        if self.share is None:
             return ""
 
         extension = nombre_archivo.lower().rsplit(".", 1)[-1]
@@ -124,14 +129,14 @@ class AzureService:
     def _subir_bytes(
         self, nit: str, cedula: str, nombre: str, contenido: bytes, content_type: str
     ) -> str:
-        if self.container_client is None:
+        if self.share is None:
             return ""
 
-        ruta = self._ruta(nit, cedula, nombre)
-        blob = self.container_client.get_blob_client(ruta)
-        blob.upload_blob(
+        self._asegurar_directorios(nit, cedula)
+        file_client = self.share.get_file_client(self._ruta(nit, cedula, nombre))
+        # upload_file sobrescribe si el archivo ya existe
+        file_client.upload_file(
             contenido,
-            overwrite=True,
             content_settings=ContentSettings(content_type=content_type),
         )
-        return blob.url
+        return file_client.url

@@ -2,21 +2,44 @@ from typing import Optional
 from app.models import ResultadoPDF
 from app.services.azure_service import AzureService
 from app.services.sp_service import SPService
+import pyodbc
+import os
+from dotenv import load_dotenv
 
+load_dotenv()
 
 class ProcesadorIncapacidades:
-    """
-    Procesa archivos de incapacidad (PDF, imágenes, etc.)
-    para el flujo QUALA.
-    """
-
     def __init__(self):
         self.azure = AzureService()
         self.sp_service = SPService()
 
-    # --------------------------------------------------------
-    # Validaciones de datos parseados
-    # --------------------------------------------------------
+    def _obtener_radicado_por_id(self, id_registro: int) -> Optional[str]:
+        """
+        Consulta la base de datos directamente para obtener el NO_RADICACION
+        usando el ID insertado por el SP. (Plan de respaldo)
+        """
+        try:
+            server = os.getenv("DB_SERVER")
+            database = os.getenv("DB_DATABASE")
+            username = os.getenv("DB_USERNAME")
+            password = os.getenv("DB_PASSWORD")
+            driver = os.getenv("DB_DRIVER", "{ODBC Driver 17 for SQL Server}")
+            
+            conn_str = f"DRIVER={driver};SERVER={server};DATABASE={database};UID={username};PWD={password}"
+            conn = pyodbc.connect(conn_str)
+            cursor = conn.cursor()
+            
+            cursor.execute("SELECT NO_RADICACION FROM VALIDACION_CORREO_SISTEMA WHERE ID = ?", id_registro)
+            row = cursor.fetchone()
+            conn.close()
+            
+            if row and row[0]:
+                return str(row[0]).strip()
+            return None
+        except Exception as e:
+            print(f"Error consultando respaldo de BD: {e}")
+            return None
+
     def validar_datos(self, datos):
         if not datos.cedula:
             raise ValueError("No se pudo extraer la cédula del PDF")
@@ -25,15 +48,9 @@ class ProcesadorIncapacidades:
         if not datos.fecha_inicio or not datos.fecha_fin:
             raise ValueError("No se pudieron extraer las fechas del PDF")
 
-    # --------------------------------------------------------
-    # Ejecuta SP
-    # --------------------------------------------------------
     def ejecutar_sp(self, datos) -> dict:
         return self.sp_service.ejecutar_sp(datos)
 
-    # --------------------------------------------------------
-    # Procesamiento principal (acepta cualquier formato)
-    # --------------------------------------------------------
     def procesar_archivo_bytes(
         self,
         archivo_bytes: bytes,
@@ -69,7 +86,6 @@ class ProcesadorIncapacidades:
                 except Exception as e_parse:
                     resultado.tipo_archivo = "pdf"
                     resultado.error = f"PDF no parseable: {e_parse}"
-                    # Se trata como soporte igual
                     datos = None
 
             # ── 2. IMAGEN → sin parseo ────────────────────────
@@ -98,12 +114,16 @@ class ProcesadorIncapacidades:
                 self.validar_datos(datos)
 
                 sp = self.ejecutar_sp(datos)
-                resultado.id_registro = sp["id_registro"]
-                resultado.mensaje = sp["mensaje"]
-                resultado.estado_carga = sp["estado_carga"]
-                resultado.no_radicacion_encontrado = sp["no_radicacion_encontrado"]
-                resultado.id_incapacidad_encontrada = sp["id_incapacidad_encontrada"]
-                resultado.es_prorroga = sp["es_prorroga"]
+                resultado.id_registro = sp.get("id_registro")
+                resultado.mensaje = sp.get("mensaje")
+                resultado.estado_carga = sp.get("estado_carga")
+                resultado.no_radicacion_encontrado = sp.get("no_radicacion_encontrado")
+                resultado.id_incapacidad_encontrada = sp.get("id_incapacidad_encontrada")
+                resultado.es_prorroga = sp.get("es_prorroga", False)
+
+                # 🔥 RESPALDO: Si el SP no devolvió el radicado, lo sacamos de la BD
+                if not resultado.no_radicacion_encontrado and resultado.id_registro:
+                    resultado.no_radicacion_encontrado = self._obtener_radicado_por_id(resultado.id_registro)
 
             # ── 5. Adjuntar a Azure ───────────────────────────
             if datos and datos.nit_aportante and datos.cedula:
@@ -111,35 +131,35 @@ class ProcesadorIncapacidades:
                     nit = datos.nit_aportante
                     cedula = datos.cedula
 
+                    # Si hay no_radicacion (ya sea del SP o del respaldo SQL)
                     if resultado.no_radicacion_encontrado:
-                        nombre_pdf_rad = (
-                            f"{resultado.no_radicacion_encontrado}.pdf"
-                        )
+                        nombre_pdf_rad = f"{resultado.no_radicacion_encontrado}.pdf"
+                        
+                        # ¿Existe en Azure?
                         if self.azure.existe_pdf(nit, cedula, nombre_pdf_rad):
-                            pdf_actual = self.azure.descargar_pdf(
-                                nit, cedula, nombre_pdf_rad
-                            )
+                            # Descargar, fusionar y subir
+                            pdf_existente = self.azure.descargar_pdf(nit, cedula, nombre_pdf_rad)
                             url = self.azure.fusionar_y_subir(
                                 nit=nit,
                                 cedula=cedula,
-                                pdf_principal=pdf_actual,
+                                pdf_principal=archivo_bytes,
                                 nombre_pdf_destino=nombre_pdf_rad,
-                                pdf_anterior=archivo_bytes,
+                                pdf_anterior=pdf_existente,
                             )
                             resultado.pdf_adjuntado = True
                             resultado.url_azure = url
                         else:
-                            # Sube como soporte (no hay PDF de radicación previo)
+                            # No existía, lo subimos con el nombre del radicado
                             url = self.azure.subir_soporte(
                                 nit=nit,
                                 cedula=cedula,
-                                nombre_archivo=nombre_archivo,
+                                nombre_archivo=nombre_pdf_rad,
                                 contenido=archivo_bytes,
                             )
                             resultado.pdf_adjuntado = True
                             resultado.url_azure = url
                     else:
-                        # Sin no_radicacion → soporte directo
+                        # No hay radicado, se sube con el nombre original
                         url = self.azure.subir_soporte(
                             nit=nit,
                             cedula=cedula,
