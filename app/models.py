@@ -1,7 +1,7 @@
 from pydantic import BaseModel, validator
 from typing import Optional, List
 from datetime import datetime
-
+from typing import List, Optional, Any
 
 class IncapacidadData(BaseModel):
     numero_solicitud: Optional[str] = None
