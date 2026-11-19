@@ -61,6 +61,8 @@ NIT_QUALA = "860074450"
 EXIGIR_CEDULA_ANCLADA = False 
 REORDENAR_APELLIDOS_PRIMERO = True
 MAX_PAGINAS = 40
+DIAS_LICENCIA_PATERNIDAD = 14    
+DIAS_LICENCIA_MATERNIDAD = 126   
 MAX_PROFUNDIDAD = 2
 _OCR_DPI = 200        
 _OCR_TIMEOUT = 90      
@@ -211,20 +213,29 @@ def _sin_dias_leidos(t: str) -> bool:
         _cache_put(_sind_cache, k, v)
     return v
 
+_PAL_COMUN = set("DE LA EL EN POR CON LOS LAS DEL QUE FECHA PACIENTE DIAS NOMBRE DOCUMENTO INCAPACIDAD DIAGNOSTICO TIPO PARA SERVICIO SALUD HISTORIA CLINICA SIN ANTECEDENTES ANTECEDENTES EXAMEN FISICO PROF DATOS REGISTRO MEDICO CERTIFICADO IDENTIFICACION NUMERO REGISTRO CIVIL NACIMIENTO DECLARANTE COLOMBIA REPUBLICA TESTIGO APELLIDOS NOMBRES COMPLETOS ESTADO ORGANIZACION ELECTORAL OFICINA FIRMA MUNICIPIO DEPARTAMENTO NACIDO VIVO".split())
+
+def _score_rot(img, rot: int) -> int:
+    im = img.rotate(-rot, expand=True, fillcolor=255) if rot else img
+    try:
+        txt = pytesseract.image_to_string(im, lang="spa+eng", config="--oem 1 --psm 6", timeout=15) or ""
+    except Exception:
+        return 0
+    w = re.findall(r"[A-Za-zÁÉÍÓÚáéíóúñÑ]+", txt)
+    return sum(1 for x in w if len(x) >= 3 and x.upper() in _PAL_COMUN)
+
 def _rotacion_necesaria(img) -> int:
     chico = img.copy()
-    chico.thumbnail((700, 700))
-    try:
-        osd = pytesseract.image_to_osd(chico, config="--psm 0", output_type=pytesseract.Output.DICT, timeout=5)
-        if float(osd.get("orientation_conf", 0)) >= 1.0: return int(osd.get("rotate", 0)) % 360
-    except Exception: pass
-    mejor, mejor_s = 0, -1
-    for rot in (0, 90, 180, 270):
-        im = chico.rotate(-rot, expand=True, fillcolor=255) if rot else chico
-        try: txt = pytesseract.image_to_string(im, lang="spa+eng", config="--oem 1 --psm 6", timeout=8) or ""
-        except Exception: continue
-        s = len(re.findall(r"[A-Za-zÁÉÍÓÚáéíóúñÑ]{4,}", txt))
-        if s > mejor_s: mejor, mejor_s = rot, s
+    chico.thumbnail((1100, 1100))
+    sc = {0: _score_rot(chico, 0)}
+    if sc[0] < 25:
+        sc[180] = _score_rot(chico, 180)
+        if max(sc.values()) < 25:
+            sc[90] = _score_rot(chico, 90)
+            sc[270] = _score_rot(chico, 270)
+    mejor = max(sc, key=lambda r: sc[r])
+    if mejor != 0 and sc[mejor] < max(8, sc[0] * 1.5):
+        return 0
     return mejor
 
 def _ocr_pagina_variantes(page, max_variantes: int = 2, info: Optional[dict] = None, desde: int = 0) -> List[str]:
@@ -233,9 +244,10 @@ def _ocr_pagina_variantes(page, max_variantes: int = 2, info: Optional[dict] = N
     renders = info.setdefault("renders", {})
     base = _OCR_DPI
     combos = [
+        (base, "auto", "--psm 6"),
         (base, "prep", "--psm 6"),
-        (base, "gris", "--psm 6"),
-        (base, "prep", ""),
+        (300, "auto", "--psm 6"),
+        (base, "gris", ""),
     ]
     try:
         for dpi, modo, cfg in combos[desde:max_variantes]:
@@ -250,6 +262,7 @@ def _ocr_pagina_variantes(page, max_variantes: int = 2, info: Optional[dict] = N
                         renders[dpi] = g0.rotate(-rot, expand=True, fillcolor=255) if rot else g0
                     g = renders[dpi]
                     if modo == "prep": renders[key] = _preprocesar(g)
+                    elif modo == "auto": renders[key] = ImageOps.autocontrast(g, cutoff=2)
                     elif modo == "pil":
                         try: renders[key] = _preprocesar_pil(g)
                         except Exception: renders[key] = g
@@ -279,6 +292,33 @@ def _consenso_cedula(cands: List[str]) -> Tuple[Optional[str], bool]:
         if v <= len(mismas) / 2: confiable = False
         res.append(d)
     return "".join(res), confiable
+
+
+
+def _extraer_datos_salud_en_casa(t: str):
+
+    dias = None
+    m = re.search(r'INCAPACIDAD\s+(?:MEDICA|MÉDICA)?\s*(?:DURANTE|POR)\s*(\d{1,3})\s*DIAS?', t, re.I)
+    if m:
+        dias = int(m.group(1))
+    g = _extraer_datos_generico(t)
+    
+    if dias:
+        g.dias_totales = dias
+        g.dias_leidos = dias
+        
+
+        m_fecha = re.search(r'Fecha\s+inicio\s+y\s+fin\s+de\s+la\s+atenci[oó]n\s+(\d{4}-\d{2}-\d{2})', t, re.I)
+        if m_fecha:
+            fi = m_fecha.group(1)
+
+            d_i = datetime.strptime(fi, "%Y-%m-%d")
+            ff = (d_i + timedelta(days=dias - 1)).strftime("%Y-%m-%d")
+            g.fecha_inicio = fi
+            g.fecha_fin = ff
+            g.pares = [(fi, ff)]
+            
+    return g
 
 def _extraer_datos_votando(candidatos: List[str]):
     lista = []
@@ -351,11 +391,12 @@ def _normalizar_fecha(fecha_str: str) -> Optional[str]:
     return fecha_str
 
 def _limpiar_texto(t: str) -> str:
-    t = unicodedata.normalize("NFC", t or "").replace("\xa0", " ")
+    t = re.sub(r'</?[A-Za-z][^<>\n]{0,100}>', ' ', t or "")
+    t = unicodedata.normalize("NFC", t).replace("\xa0", " ")
     t = re.sub(r'(?m)^\s*\d{1,2}\s*(?:AM|PM)\s*\d{4,6}\s*$', '', t) 
     t = re.sub(r'(?:\d{1,2}\s*(?:AM|PM)\s*\d{4,6}\s*){3,}', ' ', t) 
     t = re.sub(r'[ \t]+', ' ', t)
-    t = re.sub(r'(?<=\d)\s(?=\d{1,3}(?!\d))', '', t)
+    t = re.sub(r'(?<![\d/\-:.,])(\d{1,3}) (?=\d{3}(?![\d/\-:]))', r'\1', t)
     return t
 
 _MESES = {'ene': 1, 'enero': 1, 'feb': 2, 'febrero': 2, 'mar': 3, 'marzo': 3, 'abr': 4, 'abril': 4, 'may': 5, 'mayo': 5, 'jun': 6, 'junio': 6, 'jul': 7, 'julio': 7, 'ago': 8, 'agosto': 8, 'sep': 9, 'sept': 9, 'septiembre': 9, 'set': 9, 'oct': 10, 'octubre': 10, 'nov': 11, 'noviembre': 11, 'dic': 12, 'diciembre': 12}
@@ -430,6 +471,9 @@ def _extraer_fechas_generico(t: str) -> List[Tuple[str, str]]:
     return []
 
 _PATRONES_DIAS = [
+    r'Numero\s+Dias[\s\S]{0,60}?\b(\d{1,3})\b',
+    r'\b\d{8,12}\s*\n\s*(\d{1,3})\s*\n',
+    
     r'D[ií]as?\s+(?:de\s+)?incapacidad(?:\s+o\s+licencia)?\s*:?\s*(\d{1,3})\b', 
     r'D[ií]as?\s+solicitados?\s*:?\s*(\d{1,3})\b',
     r'(?:N[°º]?\.?\s*)?Total\s+d[ií]as(?:\s+de\s+incapacidad)?\s*:?\s*(\d{1,3})\b',
@@ -463,9 +507,15 @@ def _extraer_dias_generico(t: str) -> Optional[int]:
 _CIE_CODE = r'([A-TV-Z][0-9OIl]{2,3}(?:\.[0-9OIl])?[A-Z0-9]?)\b'
 
 def _norm_dx(code: str) -> str:
-    code = code.replace(".", "").upper()
-    if len(code) >= 3 and code[0].isalpha():
-        code = code[0] + code[1:].replace("O", "0").replace("I", "1").replace("L", "1")
+    code = code.upper().strip()
+    if code and code[0].isalpha():
+        if '.' in code:
+            p1, p2 = code.split('.', 1)
+            p1 = p1[0] + p1[1:].replace("O", "0").replace("I", "1").replace("L", "1")
+            p2 = p2.replace("O", "0").replace("I", "1").replace("L", "1")
+            return f"{p1}.{p2}"
+        else:
+            return code[0] + code[1:].replace("O", "0").replace("I", "1").replace("L", "1")
     return code
 
 _DX_LABELS = [
@@ -475,23 +525,29 @@ _DX_LABELS = [
 ]
 
 def _extraer_diagnostico_generico(t: str) -> Optional[str]:
+    # 1. Buscar diagnóstico explícito (CIE-10, Código, Principal)
     m = re.search(r'(?:CIE\s*-?\s*10|C[oó]digo\s+Diagn[oó]stico|Diagn[oó]stico\s+Principal)\s*:?\s*([A-TV-Z][0-9OIl]{2}\.?[0-9OIl]?[A-Z]?)', t, re.I)
     if m:
         return _norm_dx(m.group(1))
 
-    m = re.search(r'[A-Z0-9.]{3,8}_([A-TV-Z][0-9OIl]{2}\.?[0-9OIl]?[A-Z]?)(?![A-Za-z0-9])', t)
-    if m: return _norm_dx(m.group(1))
-    
+    # 2. Buscar diagnóstico con formato "Diagnóstico: 300X" (Virrey Solís)
+    m = re.search(r'Diagn[oó]stico\s*:\s*([A-Z0-9]{3,6})', t, re.I)
+    if m and re.search(r'\d', m.group(1)):
+        return _norm_dx(m.group(1))
+
+    # 3. Buscar en etiquetas estándar
     for lbl in _DX_LABELS:
         for m in re.finditer(r'(?i:' + lbl + r')\s*[:\-]?\s*[\[\(]?\s*(?<![A-Za-z0-9])' + _CIE_CODE, t):
             if re.search(r'\d', m.group(1)): return _norm_dx(m.group(1))
             
+    # 4. Buscar cualquier código CIE-10
     for m in re.finditer(r'(?<![A-Za-z0-9])' + _CIE_CODE, t):
         code = m.group(1)
         if not re.search(r'\d', code) or len(code) < 4: continue
         ctx = t[max(0, m.start() - 40):m.start()].lower()
         if any(k in ctx for k in ("nit", "tel", "teléfono", "telefono", "no.", "factura", "historia", "reps", "pr -")): continue
         return _norm_dx(code)
+        
     return None
 
 _TIPO_DOC = r'(?:CC|C\.C\.|TI|CE|PEP|PPT|PT|PA|RC|MS|CD|SC)'
@@ -501,7 +557,7 @@ _ANCLAS_CEDULA_PACIENTE = [
     r'Tipo\s+y\s+No\.?\s+de\s+documento\s*:?\s*' + _TIPO_DOC + r'?\s*[-:.]?\s*' + _NUM,
     r'Tipo\s+(?:de\s+)?documento\s*:?\s*\S+\s+N[uú]mero\s*:?\s*' + _NUM, r'#\s*Doc\s*:?\s*' + _NUM,
     r'N[uú]mero\s+de\s+Identificaci[oó]n\s*:?\s*' + _TIPO_DOC + r'?\s*[-:.]?\s*' + _NUM, r'N[uú]mero\s+de\s+documento\s*:?\s*' + _NUM,
-    r'(?<![A-Za-z])Documento\s*:\s*' + _NUM, r'N[°º.o]*\.?\s*Documento\s*:?\s*' + _TIPO_DOC + r'?\s*' + _NUM, # Virrey Solís
+    r'(?<![A-Za-z])Documento\s*:\s*(?:' + _TIPO_DOC + r'\s*[-:.]?\s*)?' + _NUM, r'N[°º.o]*\.?\s*Documento\s*:?\s*' + _TIPO_DOC + r'?\s*' + _NUM, # Virrey Solís
     r'Documento\s+de\s+identidad\s*:?\s*' + _TIPO_DOC + r'?\s*[:\-]?\s*' + _NUM, r'Documento\s+N[°º.]*\s*:?\s*' + _TIPO_DOC + r'\s*[:\-]?\s*' + _NUM,
     r'DOCUMENTO\s+DE\s+IDENTIFICACI[OÓ]N\s+CC\s*[-:]?\s*' + _NUM, # Colsanitas
     r'(?:Cot\w{3,8}|Afiliado|Paciente|Usuario)\s*[-:]?\s*' + _TIPO_DOC + r'\s*[-:]?\s*' + _NUM,
@@ -521,6 +577,8 @@ _MEDICO_CEDULA_PATTERNS = [
     r'M[eé]dico\s*:?\s*' + _NUM + r'\s+[A-ZÁÉÍÓÚÑ]{3,}', r'Doc\.?\s*Ident\.?\s*:?\s*(?:CC\s*)?' + _NUM,
     r'Firmad\w*[^\n]{0,100}?CC\s*[-:]?\s*' + _NUM, r'Ciudadan[ií]a\s*' + _NUM + r'\s*\n?\s*M[EÉeé]DICO',
     r'(?:Firma|Especialidad)[\s\S]{0,200}?CC\s*[-:]?\s*' + _NUM,
+     r'CC\s*[-:]?\s*' + _NUM + r'\s*\n\s*M[EÉ]DICO\b',
+    r'M[EÉ]DICO\s+(?:GENERAL|ESPECIALISTA|CIRUJANO|TRATANTE)\s*:?\s*' + _NUM,
 ]
 
 _CEDULAS_MEDICOS_EXPLICITAS = {"1098682577"}
@@ -678,24 +736,171 @@ def _extraer_datos_generico(t: str, extra_excluir=()):
                 pares = [(fi0, ff0)]
 
     fi, ff = pares[0] if pares else (None, None)
+    
     if dias is None and len(pares) == 1:
         calc = _dias_entre(fi, ff)
-        if calc >= 1: dias = calc
+        if calc >= 1:
+            dias = calc
+            dias_leidos = calc  
+            
     return SimpleNamespace(cedula=cedula, nombre=nombre, fecha_inicio=fi, fecha_fin=ff, pares=pares, dias_totales=dias, dias_pagar=None, diagnostico=diag, numero_solicitud=num_sol, cedula_anclada=anclada, dias_leidos=dias_leidos)
 
-def _extraer_datos_virrey(t: str):
+
+_NOMBRE_RX = r'([A-ZÁÉÍÓÚÑ]{2,}(?:[ \t]+[A-ZÁÉÍÓÚÑ]{2,}){1,5})'
+
+def _fix_dx_ocr(code: str) -> str:
+    """Corrige confusiones típicas de OCR en un código CIE-10 (letra + 2-3 dígitos, opcional X final)."""
+    c = (code or "").upper().replace(".", "").strip()
+    if len(c) < 3 or not c[0].isalpha(): return c
+    tabla = {"O": "0", "I": "1", "L": "1", "G": "6", "S": "5", "B": "8", "Z": "2", "Q": "0"}
+    cuerpo = list(c[1:])
+    for i, ch in enumerate(cuerpo):
+        ultimo = (i == len(cuerpo) - 1 and len(cuerpo) == 3)
+        if ch.isalpha() and ch in tabla and not (ultimo and ch == "X"):
+            cuerpo[i] = tabla[ch]
+    return c[0] + "".join(cuerpo)
+
+def _extraer_datos_cafam_cert(t: str):
+    """Certificado de Incapacidad de CAFAM (tabla con etiquetas y valores en renglones distintos)."""
+    t = unicodedata.normalize("NFC", t or "").replace("\xa0", " ")
+    g = _extraer_datos_generico(t)
+    m = re.search(r'Identificaci[oó]n[\s\S]{0,80}?\n[^\n]*?' + _NOMBRE_RX + r'[ \t|!¡]+CC[ \t]*[-:]?[ \t]*(\d{6,11})', t)
+    if not m:
+        m = re.search(_NOMBRE_RX + r'[ \t|!¡]+CC[ \t]*[-:]?[ \t]*(\d{6,11})[ \t]+(?:COTIZANTE|BENEFICIARIO)', t)
+    if m:
+        g.nombre = " ".join(m.group(1).split())
+        g.cedula, g.cedula_anclada = _dig(m.group(2)), True
+    i = re.search(r'Fecha\s+inicial', t, re.I)
+    zona = t[i.start(): i.start() + 500] if i else t
+    fechas = []
+    for x in re.findall(r'(?<!\d)(\d{2}/\d{2}/\d{4})(?!\d)', zona):
+        f = _parse_fecha(x)
+        if f and f not in fechas: fechas.append(f)
+    if len(fechas) >= 2:
+        fi, ff = fechas[0], fechas[1]
+        g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+    md = re.search(r'D[ií]as\s+solicitados[\s\S]{0,120}?\n[^\n]*?\b(\d{1,3})\b\s+[A-ZÁÉÍÓÚa-z]+\s+D[IÍií]AS', t)
+    if not md:
+        md = re.search(r'(?:ENFERMEDAD\s+GENERAL|ACCIDENTE\s+[A-Z ]+|LICENCIA\s+[A-Z ]+)\s+(\d{1,3})\b', t)
+    if md:
+        g.dias_totales = g.dias_leidos = int(md.group(1))
+    elif g.pares:
+        g.dias_leidos = None
+    mx = re.search(r'\n[^\nA-Za-z0-9]*([A-Z][0-9OIlGgSsXx]{2,3})[ \t]+\d{2}/\d{2}/\d{4}', t)
+    if mx: g.diagnostico = _fix_dx_ocr(mx.group(1))
+    return g
+
+def _extraer_datos_cafam(t: str):
+    """Record clínico CAFAM: la tabla 'Incapacidad' tiene valores en el renglón siguiente."""
+    g = _extraer_datos_generico(t)
+    m = re.search(r'Incapacidad[\s\S]{0,400}?\b(\d{1,3})\s+(\d{4}-\d{2}-\d{2})\s+(\d{4}-\d{2}-\d{2})', t)
+    if m:
+        dias, fi, ff = int(m.group(1)), m.group(2), m.group(3)
+        g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+        g.dias_totales = g.dias_leidos = dias
+    else:
+        m_fi = re.search(r'Fecha\s+Inicial\s+Incap\s*:?\s*(' + _FECHA_ANY + r')', t, re.I)
+        m_ff = re.search(r'Fecha\s+Final\s+Incap\s*:?\s*(' + _FECHA_ANY + r')', t, re.I)
+        if m_fi and m_ff:
+            fi, ff = _parse_fecha(m_fi.group(1)), _parse_fecha(m_ff.group(1))
+            if fi and ff: g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+    mdx = re.search(r'\b\d{6,}\s+([A-Z]\d{2,3}[A-Z0-9]?)\s*-', t) or re.search(r'DX\s+Ppal\s*:?\s*([A-Z]\d{2,3}[A-Z0-9]?)', t, re.I)
+    if mdx: g.diagnostico = _norm_dx(mdx.group(1))
+    mc = re.search(r'Identificaci[oó]n\s+Sexo[\s\S]{0,40}?(?:CC)?\s*-?\s*(\d{6,11})\b', t)
+    if mc:
+        g.cedula, g.cedula_anclada = _dig(mc.group(1)), True
+    mn = re.search(r'\n' + _NOMBRE_RX + r'[ \t]+\d{4}-\d{2}-\d{2}[ \t]+\d{1,3}[ \t]+A[ñn]os', t)
+    if mn: g.nombre = " ".join(mn.group(1).split())
+    if g.fecha_inicio and g.fecha_fin and g.dias_totales:
+        try:
+            if _dias_entre(g.fecha_inicio, g.fecha_fin) != g.dias_totales:
+                g.dias_leidos = g.dias_totales
+        except Exception: pass
+    return g
+
+def _extraer_datos_sabana(t: str):
     t = _limpiar_texto(t)
     g = _extraer_datos_generico(t)
-    i = re.search(r'DATOS\s+DEL\s+PACIENTE', t, re.I)
-    if not i: return g
-    sec = t[i.end(): i.end() + 800]
-    j = re.search(r'DATOS\s+DE\s+LA\s+TRANSAC', sec, re.I)
-    if j: sec = sec[:j.start()]
-    m = re.search(r'(?<![A-Za-z])Documento\s*:\s*' + _NUM, sec, re.I)
-    if m: g.cedula, g.cedula_anclada = _dig(m.group(1)), True
-    nombres = _nombres_tras(r'Nombre\s*:\s*', sec)
-    if nombres: g.nombre = nombres[0]
+    m_ced = re.search(r'(?:H[IO]ST[EO]RIA\s+CL[IÍ]NICA|HISTORIA\s+CLINICA)\s+No\.?\s*CC\s*(\d{6,11})', t, re.I)
+    if not m_ced: m_ced = re.search(r'\bCC\s+(\d{6,11})\s+--', t)
+    if m_ced:
+        g.cedula, g.cedula_anclada = _dig(m_ced.group(1)), True
+    m_nom = re.search(r'--[ \t]*([A-ZÁÉÍÓÚÑ]{2,}(?:[ \t]+[A-ZÁÉÍÓÚÑ]{2,}){1,5})', t)
+    if m_nom: g.nombre = " ".join(m_nom.group(1).split())
+    m_f = re.search(r'Fecha\s+inicia\s*:\s*(' + _FECHA_ANY + r')[\s\S]{0,40}?Fecha\s+Final\s*:\s*(' + _FECHA_ANY + r')', t, re.I)
+    if m_f:
+        fi, ff = _parse_fecha(m_f.group(1)), _parse_fecha(m_f.group(2))
+        if fi and ff: g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+    m_d = re.search(r'D[ií]as\s+De\s+Incapacidad\s+O\s+Licencia\s*:\s*(\d{1,3})', t, re.I) or re.search(r'INCAPACIDAD\s+POR\s+(\d{1,3})\s+D[IÍ]AS', t, re.I)
+    if m_d: g.dias_totales = g.dias_leidos = int(m_d.group(1))
+    m_x = re.search(r'Diagn[oó]stico\s+Principal\s*:\s*([A-Z][0-9OIl]{2,3}[A-Z0-9]?)\b', t, re.I) or re.search(r'\bPRINCIPAL\s+([A-Z][0-9]{3})\b', t)
+    if m_x: g.diagnostico = _norm_dx(m_x.group(1))
     return g
+
+def _extraer_datos_uros(t: str):
+    t = _limpiar_texto(t)
+    g = _extraer_datos_generico(t)
+    pac = t
+    j = re.search(r'INFORMACI[OÓ]N\s+DE\s+LA\s+IPS', t, re.I)
+    if j: pac = t[:j.start()]
+    m_ced = re.search(r'No\.?\s+IDENTIFICACI[OÓ]N\s*:\s*(?:CC|TI|CE|PEP|PPT)?\s*(\d{6,11})', pac, re.I)
+    if m_ced: g.cedula, g.cedula_anclada = _dig(m_ced.group(1)), True
+    m_nom = re.search(r'PACIENTE\s*:\s*' + _NOMBRE_RX, pac)
+    if m_nom:
+        toks = [x for x in m_nom.group(1).split() if x not in ("NO", "EPS")]
+        g.nombre = " ".join(toks)
+    m_dias = re.search(r'D[IÍ]AS\s+DE\s+INCAPACIDAD\s*:\s*(\d+)', t, re.I)
+    if m_dias: g.dias_totales = g.dias_leidos = int(m_dias.group(1))
+    m_fi = re.search(r'FECHA\s+DE\s+INICIO\s+DE\s+LA\s+INCAPACIDAD\s*:\s*(' + _FECHA_ANY + r')', t, re.I)
+    m_ff = re.search(r'FECHA\s+DE\s+TERMINACI[OÓ]N\s+DE\s+LA\s+INCAPACIDAD\s*:\s*(' + _FECHA_ANY + r')', t, re.I)
+    if m_fi and m_ff:
+        fi, ff = _parse_fecha(m_fi.group(1)), _parse_fecha(m_ff.group(1))
+        if fi and ff: g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+    m_dx = re.search(r'DIAGNOSTICO\s*\n?\s*([A-Z][0-9OIl]{2}[0-9A-Z]?)\s+[A-ZÁÉÍÓÚ]', t)
+    if m_dx: g.diagnostico = _norm_dx(m_dx.group(1))
+    return g
+
+
+def _extraer_datos(t: str):
+    t = t or ""
+    
+    # Rechazar explícitamente el Registro Civil (no es incapacidad)
+    if re.search(r'CERTIFICADO\s+DE\s+NACIDO\s+VIVO|REGISTRO\s+CIVIL\s+DE\s+NACIMIENTO|ANTECEDENTE\s+PARA\s+EL\s+REGISTRO', t, re.I):
+        return SimpleNamespace(cedula=None, nombre=None, fecha_inicio=None, fecha_fin=None, pares=[], dias_totales=None, dias_pagar=None, diagnostico=None, numero_solicitud=None, cedula_anclada=False, dias_leidos=None)
+    
+    if re.search(r'Certificado\s+de\s+Incapacidad', t, re.I) and re.search(r'D[ií]as\s+solicitados', t, re.I):
+        return _extraer_datos_cafam_cert(t)
+
+    if "CLINICA UROS" in t.upper() or "CLÍNICA UROS" in t.upper():
+        return _extraer_datos_uros(t)
+        
+    if "UNIVERSIDAD DE LA SABANA" in t.upper() or "CLINICA UNIVERSIDAD" in t.upper():
+        return _extraer_datos_sabana(t)
+    
+    if "CLINICA PALERMO" in t.upper() or "CLÍNICA PALERMO" in t.upper():
+        return _extraer_datos_palermo(t)
+        
+    if "SALUD EN CASA" in t.upper() or "EMERGENCIAS MEDICAS DOMICILIARIAS" in t.upper():
+        return _extraer_datos_salud_en_casa(t)
+        
+    if "RECORD CLINICO" in t.upper():
+        return _extraer_datos_cafam(t)
+        
+    if re.search(r'ENTIDAD\s+RESPONSABLE\s+DEL\s+PAGO', t, re.I) and re.search(r'DATOS\s+DEL\s+PACIENTE', t, re.I):
+        return _extraer_datos_virrey(t)
+        
+    if re.search(r'LICENCIAS?\s+Y\s+AUSENCIAS', t, re.I): 
+        return _extraer_datos_licencia(t)
+        
+    if (re.search(r'COLSUBSIDIO', t, re.I) and re.search(r'Incapacidad\s+M[eé]dica', t, re.I) and re.search(r'Nombre\s+del\s+Paciente', t, re.I)): 
+        return _extraer_datos_colsubsidio(t)
+    
+    d = _extraer_datos_generico(t)
+    if (not d.cedula and not d.fecha_inicio and re.search(r'Nombre\s+del\s+[Pp]aciente', t) and re.search(r'Fecha\s+(?:de\s+)?Inicio\s+(?:de\s+)?Incapacidad', t, re.I)): 
+        return _extraer_datos_quirurgico(t)
+    return d
+
+
 
 def _extraer_datos_colsubsidio(t: str):
     t = _limpiar_texto(t)
@@ -755,14 +960,92 @@ def _extraer_datos_licencia(t: str):
     g.dias_leidos = None
     return g
 
-def _extraer_datos(t: str):
-    t = t or ""
-    if re.search(r'LICENCIAS?\s+Y\s+AUSENCIAS', t, re.I): return _extraer_datos_licencia(t)
-    if (re.search(r'COLSUBSIDIO', t, re.I) and re.search(r'Incapacidad\s+M[eé]dica', t, re.I) and re.search(r'Nombre\s+del\s+Paciente', t, re.I)): return _extraer_datos_colsubsidio(t)
-    if re.search(r'ENTIDAD\s+RESPONSABLE\s+DEL\s+PAGO', t, re.I) and re.search(r'DATOS\s+DEL\s+PACIENTE', t, re.I): return _extraer_datos_virrey(t)
-    d = _extraer_datos_generico(t)
-    if (not d.cedula and not d.fecha_inicio and re.search(r'Nombre\s+del\s+[Pp]aciente', t) and re.search(r'Fecha\s+(?:de\s+)?Inicio\s+(?:de\s+)?Incapacidad', t, re.I)): return _extraer_datos_quirurgico(t)
-    return d
+
+def _extraer_datos_virrey(t: str):
+    t = _limpiar_texto(t)
+    g = _extraer_datos_generico(t)
+    
+    i = re.search(r'DATOS\s+DEL\s+PACIENTE', t, re.I)
+    if i:
+        sec = t[i.end(): i.end() + 800]
+        j = re.search(r'DATOS\s+DE\s+LA\s+TRANSAC', sec, re.I)
+        if j: sec = sec[:j.start()]
+        
+        m = re.search(r'(?<![A-Za-z])Documento\s*:\s*' + _NUM, sec, re.I)
+        if m: 
+            g.cedula, g.cedula_anclada = _dig(m.group(1)), True
+            
+        nombres = _nombres_tras(r'Nombre\s*:\s*', sec)
+        if nombres: g.nombre = nombres[0]
+    
+    i = re.search(r'DATOS\s+DE\s+LA\s+TRANSAC', t, re.I)
+    if i:
+        sec = t[i.end(): i.end() + 1200]
+        
+        m = re.search(r'D[ií]as\s+de\s+incapacidad\s*:\s*(\d+)', sec, re.I)
+        if m: 
+            g.dias_totales = int(m.group(1))
+            g.dias_leidos = int(m.group(1))
+        
+        m_fi = re.search(r'Fecha\s+inicio\s+incapacidad\s*:\s*(' + _FECHA_ANY + r')', sec, re.I)
+        m_ff = re.search(r'Fecha\s+final\s+incapacidad\s*:\s*(' + _FECHA_ANY + r')', sec, re.I)
+        if m_fi and m_ff:
+            fi = _parse_fecha(m_fi.group(1))
+            ff = _parse_fecha(m_ff.group(1))
+            if fi and ff:
+                g.fecha_inicio = fi
+                g.fecha_fin = ff
+                g.pares = [(fi, ff)]
+        
+        m = re.search(r'Diagn[oó]stico\s*:\s*([A-Za-z][0-9OIlo]{2}\.?[0-9OIloXx]?)(?![A-Za-z0-9])', sec)
+        if m:
+            g.diagnostico = _norm_dx(m.group(1))
+    
+    # Si el diagnóstico no se encontró en la transacción, buscarlo globalmente
+    if not g.diagnostico:
+        m = re.search(r'Diagn[oó]stico\s*:\s*([A-Za-z][0-9OIlo]{2}\.?[0-9OIloXx]?)(?![A-Za-z0-9])', t)
+        if m:
+            g.diagnostico = _norm_dx(m.group(1))
+    if g.nombre:
+        g.nombre = re.sub(r'\s+', ' ', g.nombre.replace(',', ' ')).strip()
+    return g
+
+def _extraer_datos_palermo(t: str):
+    t = _limpiar_texto(t)
+    g = _extraer_datos_generico(t)
+    
+    # 1. Extraer cédula y nombre (formato "CC 1007297766")
+    m_ced = re.search(r'(?:Tipo\s+y\s+n[úu]mero\s+de\s+identificaci[oó]n|Documento)\s*:\s*CC\s*(\d{6,11})', t, re.I)
+    if m_ced:
+        g.cedula = _dig(m_ced.group(1))
+        g.cedula_anclada = True
+        
+    m_nom = re.search(r'Paciente\s*:\s*([A-ZÁÉÍÓÚÑ\s]{5,60})', t, re.I)
+    if m_nom:
+        g.nombre = m_nom.group(1).strip()
+    
+    # 2. Extraer fechas y días
+    m_dias = re.search(r'D[ií]as\s+de\s+incapacidad\s*:\s*(\d+)', t, re.I)
+    if m_dias:
+        g.dias_totales = int(m_dias.group(1))
+        g.dias_leidos = int(m_dias.group(1))
+        
+    m_fi = re.search(r'Fecha\s+de\s+inicio\s+de\s+la\s+incapacidad\s*:\s*(' + _FECHA_ANY + r')', t, re.I)
+    m_ff = re.search(r'Fecha\s+de\s+terminaci[oó]n\s+de\s+la\s+incapacidad\s*:\s*(' + _FECHA_ANY + r')', t, re.I)
+    if m_fi and m_ff:
+        fi = _parse_fecha(m_fi.group(1))
+        ff = _parse_fecha(m_ff.group(1))
+        if fi and ff:
+            g.fecha_inicio = fi
+            g.fecha_fin = ff
+            g.pares = [(fi, ff)]
+            
+    # 3. Extraer diagnóstico (formato "Diagnóstico principal: S860")
+    m_diag = re.search(r'Diagn[oó]stico\s+principal\s*:\s*([A-Z0-9\.]{3,6})', t, re.I)
+    if m_diag:
+        g.diagnostico = _norm_dx(m_diag.group(1))
+        
+    return g
 
 def _extraer_datos_cached(t: str):
     k = _h(t)
@@ -790,7 +1073,7 @@ def _extraer_medico(t: str) -> Tuple[str, str]:
         if m: rm = _dig(m.group(1))[:15]; break
     return nom, rm
 
-_RX_CERT = re.compile(r'incapacidad|licencias?\b|ausencias?\b', re.I)
+_RX_CERT = re.compile(r'incapacidad|licencias?\b|ausencias?\b|incapacidad\s+(?:medica|médica)?\s+(?:durante|por)', re.I)
 _RX_ORDEN_INCAP = re.compile(r'orden\s+de\s+incapacidad', re.I)
 _RX_HC = re.compile(r'historia\s+cl[ií]nica|evoluci[oó]n|anamnesis|ficha\s+cl[ií]nica|motivo\s+de\s+consulta|signos\s+vitales|examen\s+f[ií]sico', re.I)
 _RX_LABORAL = re.compile(r'presunto\s+origen[\s\S]{0,40}laboral|accidente\s+(?:de\s+)?trabajo|accidente\s+laboral|enfermedad\s+laboral|origen\s+profesional', re.I)
@@ -799,6 +1082,7 @@ _RX_COMUN = re.compile(r'enfermedad[\s_]*general|origen\s+com[uú]n|presunto\s+o
 
 def _clasificar(texto: str, asunto: str):
     low = f"{asunto}\n{texto}".lower()
+    low = re.sub(r'incapacidades\s+y\s*/\s*o\s+licencias?\s+de\s+maternidad', ' ', low)
     adv: List[str] = []
     if "licencia" in low and "paternidad" in low: return ORIGEN_COMUN, CONT_PATERNIDAD, "1", TRAMITE_PATERNIDAD, "LICENCIA PATERNIDAD", ["Licencia de paternidad detectada"]
     if "licencia" in low and "maternidad" in low: return ORIGEN_COMUN, CONT_MATERNIDAD, "1", TRAMITE_MATERNIDAD, "LICENCIA MATERNIDAD", ["Licencia de maternidad detectada"]
@@ -822,12 +1106,40 @@ def _reparar_fechas(fi: str, ff: str, dl: Optional[int]):
     if cerca(d_i) and lejos(d_f): return fi, (d_i + timedelta(days=dl - 1)).strftime("%Y-%m-%d"), True
     return fi, ff, False
 
+def _reparar_anio(fi: str, ff: str, ref: datetime) -> Tuple[str, str, bool]:
+    """
+    Solo corrige años ABSURDOS (más de 5 años en el futuro respecto a hoy).
+    NO usa ref (fecha_recepcion) para comparar, porque fecha_recepcion es
+    independiente de las fechas del PDF.
+    Devuelve (fi, ff, reparado).
+    """
+    try:
+        d_i = datetime.strptime(fi, "%Y-%m-%d")
+        d_f = datetime.strptime(ff, "%Y-%m-%d")
+    except ValueError:
+        return fi, ff, False
+
+    # Solo corregir si el año es absurdo (más de 5 años en el futuro)
+    if d_i.year <= datetime.now().year + 5:
+        return fi, ff, False
+
+    for anio in (datetime.now().year, datetime.now().year - 1):
+        try:
+            nuevo_i = d_i.replace(year=anio)
+            nuevo_f = d_f.replace(year=anio + (d_f.year - d_i.year))
+        except ValueError:
+            continue
+        if 2000 <= nuevo_i.year <= datetime.now().year + 5:
+            return nuevo_i.strftime("%Y-%m-%d"), nuevo_f.strftime("%Y-%m-%d"), True
+    return fi, ff, False
+
+
+
 def _registros_de_datos(d, texto: str, ctx, pagina: int, cedula_heredada: str = None, nombre_heredado: str = None):
     adv_base: List[str] = []
     pend: List[str] = []
-    
-    # CORRECCIÓN: Evitar error si cedula_heredada es None
-    ced = _dig(d.cedula) or _dig(cedula_heredada or "") 
+
+    ced = _dig(d.cedula) or _dig(cedula_heredada or "")
     anc = bool(getattr(d, "cedula_anclada", False)) or (cedula_heredada is not None)
     cc = ctx.cedula_correo
     nombre_final = d.nombre or nombre_heredado
@@ -835,6 +1147,13 @@ def _registros_de_datos(d, texto: str, ctx, pagina: int, cedula_heredada: str = 
     if ced and len(ced) == 11:
         ced = ced[:10]
         anc = False
+
+    votos = getattr(ctx, "votos_ced", None) or Counter()
+    if ced and votos and ced not in ctx.nums_correo:
+        mejor_v, cnt_v = votos.most_common(1)[0]
+        if mejor_v != ced and len(mejor_v) == len(ced) and _hamming(mejor_v, ced) <= 2 and cnt_v > votos.get(ced, 0):
+            adv_base.append(f"Cédula corregida por consenso entre páginas ({ced}→{mejor_v})")
+            ced, anc = mejor_v, True
 
     if ced and ced in ctx.nums_correo: anc = True
     elif ced and cc and _hamming(ced, cc) <= 2 and len(ced) != len(cc):
@@ -854,7 +1173,7 @@ def _registros_de_datos(d, texto: str, ctx, pagina: int, cedula_heredada: str = 
         pend.append("Cédula sin etiqueta confiable")
     elif cc and ced != cc and anc:
         adv_base.append(f"La cédula del documento ({ced}) difiere de la del correo ({cc})")
-    
+
     if not nombre_final: adv_base.append("Nombre no legible")
 
     pares = list(dict.fromkeys(d.pares or []))
@@ -863,9 +1182,18 @@ def _registros_de_datos(d, texto: str, ctx, pagina: int, cedula_heredada: str = 
         adv_base.append("Fechas tomadas del texto del correo")
     if not pares: pend.append("Fechas no legibles")
 
+    if pares:
+        pares_reparados = []
+        for fi, ff in pares:
+            fi2, ff2, rep_anio = _reparar_anio(fi, ff, ctx.ref)
+            if rep_anio:
+                adv_base.append(f"Año corregido en fechas ({fi}→{fi2}, {ff}→{ff2})")
+            pares_reparados.append((fi2, ff2))
+        pares = pares_reparados
+
     origen, cont, atenc, tram, obs, adv_cls = _clasificar(texto, ctx.asunto)
     med_nom, med_rm = _extraer_medico(texto)
-    diag = d.diagnostico or "9999"
+    diag = (d.diagnostico or "9999").replace(".", "").upper()
     if not d.diagnostico: adv_base.append("Diagnóstico no legible → se asigna 9999")
 
     regs = []
@@ -882,20 +1210,25 @@ def _registros_de_datos(d, texto: str, ctx, pagina: int, cedula_heredada: str = 
         except ValueError:
             pend.append("Fechas con formato inválido")
             continue
-        if f_i < ctx.ref - timedelta(days=540) or f_i > ctx.ref + timedelta(days=60): 
+        
+        if f_i.year < 2000 or f_i.year > datetime.now().year + 5:
             pend.append(f"Fecha inicio fuera de rango ({fi})")
-        elif calc < 1: 
+        elif calc < 1:
             pend.append("Fecha fin menor a fecha inicio")
-        elif calc > 366: 
-            pend.append(f"Rango de fechas sospechoso ({calc} días)")
-        elif dl is not None and dl != calc: 
+        elif calc > 366:
+            adv.append(f"Rango de fechas inusual ({calc} días); se conserva")
+            # NO se agrega a pend para que no se descarte el registro
+        elif dl is not None and dl != calc:
             pend.append(f"Días leídos ({dl}) no coinciden con las fechas ({calc})")
         elif not pend or len(pares) > 1:
             if pend: adv.append("Otro bloque de fechas de la página tuvo problemas: " + "; ".join(pend))
             regs.append((RegistroQuala(cedula=ced, nombre=nombre_final, fecha_inicio=fi, fecha_fin=ff, dias_incapacidad=calc, diagnostico=diag, origen_enfermedad=origen, tipo_contingencia=cont, tipo_atencion=atenc, tramite=tram, observ=obs, txtmednom=med_nom, txtmedrm=med_rm, txtmednumide=med_rm, advertencias=adv, paginas=[pagina]), (2 if ced in ctx.nums_correo else 0) + (1 if anc else 0)))
-    
+
     if regs and not any(p.startswith("Cédula") for p in pend): return regs, []
     return ([] if any(p.startswith("Cédula") for p in pend) else regs), pend
+
+
+
 
 def _misma_persona(a: RegistroQuala, b: RegistroQuala) -> bool:
     if (a.fecha_inicio, a.fecha_fin) != (b.fecha_inicio, b.fecha_fin): return False
@@ -1044,6 +1377,31 @@ def _ref(fecha_recepcion) -> datetime:
     try: return datetime.strptime(fecha_recepcion, "%Y-%m-%d")
     except Exception: return datetime.now()
 
+
+_RX_BASURA_NATIVA = re.compile(
+    r'<\|?ref\|?>|<\|?box\|?>|<\|?text\|?>|\[\[\s*\d+\s*,\s*\d+\s*\]\]|'
+    r'\b(?:obj|endobj|stream|endstream|xref|trailer)\b',
+    re.I,
+)
+
+
+def _texto_nativo_util(t: str) -> bool:
+    if not t:
+        return False
+    s = t.strip()
+    if len(s) < 40:
+        return False
+    if _RX_BASURA_NATIVA.search(s):
+        return False
+    palabras = re.findall(r'[A-Za-zÁÉÍÓÚáéíóúñÑ]{4,}', s)
+    if len(palabras) < 5:
+        return False
+    raros = sum(1 for c in s if not (c.isalnum() or c.isspace() or c in ".,;:()/-_áéíóúñÁÉÍÓÚÑ"))
+    if raros / max(len(s), 1) > 0.4:
+        return False
+    return True
+
+
 def _leer_pagina(page):
     nativo = page.get_text("text") or ""
     try:
@@ -1051,13 +1409,13 @@ def _leer_pagina(page):
             if w.field_value: nativo += f"\n{w.field_value}\n"
     except Exception: pass
     if _es_ruido_de_calendario(nativo): nativo = ""
-    cands = [nativo] if len(nativo.strip()) > 40 else []
+    cands = [nativo] if _texto_nativo_util(nativo) else []
     score_nat = _puntaje_campos(nativo) if cands else 0
     info: dict = {}
     if not cands or (score_nat < 4 and page.get_images()):
         verificar_ocr()
         ocr = _ocr_pagina_variantes(page, 1, info)
-        if _puntaje_campos(ocr[0]) < 3:
+        if _puntaje_campos(ocr[0]) < 5:
             extra = _ocr_pagina_variantes(page, 2, info, desde=1)
             if extra and extra[0] and _puntaje_campos(extra[0]) > _puntaje_campos(ocr[0]): ocr = extra
         if not cands or _puntaje_campos(ocr[0]) > score_nat: cands = ocr
@@ -1066,22 +1424,87 @@ def _leer_pagina(page):
     texto = cands[0]
     legible = len(re.findall(r'[A-Za-zÁÉÍÓÚáéíóúñÑ]{4,}', texto)) >= 15
     d = _extraer_datos_cached(texto)
+    # Página con fechas: lecturas OCR adicionales y votación (corrige dígitos mal leídos en cédula/fechas)
+    if d is not None and d.pares and len(texto) < 9000 and (_puntaje_campos(texto) < 6 or page.get_images()):
+        try:
+            verificar_ocr()
+            extra = _ocr_pagina_variantes(page, 4, info, desde=1)
+            lista = [texto] + [e for e in extra if e and e.strip() and e != texto]
+            if len(lista) > 1:
+                d = _extraer_datos_votando(lista)
+        except OcrNoDisponible:
+            raise
+        except Exception as e:
+            logger.warning("Votación OCR falló (pág. %s): %s", page.number, e)
     return d, texto, legible, rot
+
+
 
 def _leer_pagina_worker(pdf: bytes, i: int):
     d = fitz.open(stream=pdf, filetype="pdf")
-    try: return _leer_pagina(d[i])
-    finally: d.close()
+    try: 
+        return _leer_pagina(d[i])
+    finally: 
+        d.close()
+
+
+_RX_NACIDO = re.compile(r'CERTIFICADO\s+DE\s+NACIDO\s+VIVO|REGISTRO\s+CIVIL\s+DE\s+NACIMIENTO|ANTECEDENTE\s+PARA\s+EL\s+REGISTRO|REGISTRO\s+CIVIL', re.I)
+
+def _licencia_por_nacimiento(textos: List[str], ctx):
+    """Licencia de paternidad/maternidad a partir de certificado de nacido vivo / registro civil."""
+    full = "\n".join(t for t in textos if t)
+    if not _RX_NACIDO.search(full): return []
+    full_l = _limpiar_texto(full)
+    m = re.search(r'FECHA\s+DEL\s+NACIMIENTO[\s\S]{0,80}?(\d{4}-\d{2}-\d{2})', full_l, re.I)
+    nac = m.group(1) if m else None
+    if not nac:
+        for x in re.findall(r'(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)', full_l):
+            nac = x; break
+    if not nac: return []
+    madre = None
+    m = re.search(r'IDENTIFICACI[OÓ]N\s+DE\s+LA\s+MADRE[\s\S]{0,160}?(\d{7,11})', full_l, re.I)
+    if m: madre = _dig(m.group(1))
+    padre = None
+    cnt = Counter(_dig(x) for x in re.findall(r'(?<![A-Za-z])C\s*[CG]\s*N?[oO.]*\s*[:.]?\s*(\d{9,11})(?!\d)', full_l))
+    for n in list(cnt):
+        if madre and (_hamming(n, madre) <= 2 or n.endswith(madre) or madre.endswith(n)): del cnt[n]
+    if cnt: padre = cnt.most_common(1)[0][0]
+    low = f"{ctx.asunto}\n{getattr(ctx, 'cuerpo', '')}".lower()
+    adv = []
+    cands = {x for x in (madre, padre) if x}
+    en_correo = [x for x in cands if x in ctx.nums_correo]
+    if "maternidad" in low and madre: tipo, ced = "M", madre
+    elif "paternidad" in low and padre: tipo, ced = "P", padre
+    elif en_correo: ced = en_correo[0]; tipo = "M" if ced == madre else "P"
+    elif padre: tipo, ced = "P", padre; adv.append("Tipo de licencia inferido (paternidad): confirmar")
+    elif madre: tipo, ced = "M", madre; adv.append("Tipo de licencia inferido (maternidad): confirmar")
+    else: return []
+    dias = DIAS_LICENCIA_PATERNIDAD if tipo == "P" else DIAS_LICENCIA_MATERNIDAD
+    try:
+        fi = nac
+        ff = (datetime.strptime(fi, "%Y-%m-%d") + timedelta(days=dias - 1)).strftime("%Y-%m-%d")
+    except ValueError: return []
+    adv.append(f"Licencia de {'paternidad' if tipo == 'P' else 'maternidad'} por nacimiento ({nac}): fechas calculadas ({dias} días desde el nacimiento), verificar")
+    reg = RegistroQuala(cedula=ced, nombre=None, fecha_inicio=fi, fecha_fin=ff, dias_incapacidad=dias, diagnostico="9999",
+                        origen_enfermedad=ORIGEN_COMUN, tipo_contingencia=CONT_PATERNIDAD if tipo == "P" else CONT_MATERNIDAD,
+                        tipo_atencion="1", tramite=TRAMITE_PATERNIDAD if tipo == "P" else TRAMITE_MATERNIDAD,
+                        observ="LICENCIA PATERNIDAD" if tipo == "P" else "LICENCIA MATERNIDAD", advertencias=adv,
+                        paginas=list(range(len(textos))))
+    return [(reg, 1)]
 
 
 def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", password: str = "", fecha_recepcion: str = "") -> ResultadoQuala:
-    _extr_cache.clear(); _punt_cache.clear(); _excl_cache.clear(); _sind_cache.clear(); _fech_cache.clear()
+    _extr_cache.clear()
+    _punt_cache.clear()
+    _excl_cache.clear()
+    _sind_cache.clear()
+    _fech_cache.clear()
     res = ResultadoQuala(archivo=asunto or "correo")
     doc = None
     try:
         nums = {_dig(x) for x in re.findall(r'(?<![\d.])\d{1,3}(?:[.,]\d{3}){2}|\d{6,11}', f"{asunto} {cuerpo}")}
         nums = {n for n in nums if 6 <= len(n) <= 11} - _NITS_EMPLEADOR
-        ctx = SimpleNamespace(ref=_ref(fecha_recepcion), nums_correo=nums, asunto=asunto or "", cedula_correo=_cedula_correo(asunto, cuerpo), pares_correo=_pares_correo(cuerpo))
+        ctx = SimpleNamespace(ref=_ref(fecha_recepcion), nums_correo=nums, asunto=asunto or "", cuerpo=cuerpo or "", votos_ced=Counter(), cedula_correo=_cedula_correo(asunto, cuerpo), pares_correo=_pares_correo(cuerpo))
         items, avisos = _expandir_archivos(archivos)
         if not items:
             res.error = "Sin archivos procesables. " + "; ".join(avisos)
@@ -1097,21 +1520,48 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
         candidatos, pend_all = [], []
         diag_pag = []
         textos_cert, hay_hc, hay_cert = [], False, False
-        ultima_cedula_valida = None
-        ultimo_nombre_valido = None
 
         n_leer = min(len(doc), MAX_PAGINAS)
         futs = [_OCR_POOL.submit(_leer_pagina_worker, pdf, i) for i in range(n_leer)]
+
+        # Pre-pasada: votación de cédula/nombre entre todas las páginas (solo cédulas ancladas)
+        votos_ced, votos_nom, lecturas = Counter(), Counter(), {}
+        for i in range(n_leer):
+            try:
+                lecturas[i] = futs[i].result()
+            except OcrNoDisponible:
+                raise
+            except Exception:
+                lecturas[i] = (None, "", False, 0)
+            d_pre = lecturas[i][0]
+            if d_pre is None: continue
+            if d_pre.cedula and 6 <= len(d_pre.cedula) <= 10 and getattr(d_pre, "cedula_anclada", False):
+                votos_ced[d_pre.cedula] += 3 if re.search(r'Datos\s+de\s+Identificaci|Identificaci[oó]n\s+Sexo', lecturas[i][1], re.I) else 1
+            if d_pre.nombre and len(d_pre.nombre.split()) >= 2 and not (set(d_pre.nombre.upper().split()) & _PALABRAS_NO_NOMBRE) and not (set(d_pre.nombre.upper().split()) & _STOP_FALLBACK):
+                votos_nom[" ".join(d_pre.nombre.split())] += 1
+        _full_doc = "\n".join(lecturas[i][1] for i in lecturas if lecturas[i][1])
+        _meds = {_dig(x) for x in re.findall(r'\bReg(?:istro)?\.?(?:\s+(?:profesional|m[eé]dico))?\s*[:.]\s*[^\d\n]{0,60}\n?\s*(\d{1,3}(?:[.,]\d{3}){2}|\d{6,11})', _full_doc, re.I)}
+        for _m in _meds:
+            votos_ced.pop(_m, None)
+        ctx.votos_ced = votos_ced
+        cedula_global = votos_ced.most_common(1)[0][0] if votos_ced else None
+        nombre_global = votos_nom.most_common(1)[0][0] if votos_nom else None
+        todos_textos = []
+
+        ultima_cedula_valida = cedula_global
+        ultimo_nombre_valido = nombre_global
 
         for i, page in enumerate(doc):
             if i >= MAX_PAGINAS:
                 avisos.append(f"Se procesaron solo {MAX_PAGINAS} páginas")
                 break
             try:
-                d, texto, legible, rot = futs[i].result()
-                if rot: page.set_rotation((page.rotation + rot) % 360)
+                d, texto, legible, rot = lecturas[i]
+                if rot: 
+                    page.set_rotation((page.rotation + rot) % 360)
             except OcrNoDisponible:
-                for f in futs[i + 1:]: f.cancel()
+                for f in futs[i + 1:]: 
+                    f.cancel()
                 raise
             except Exception as e:
                 avisos.append(f"pág. {i + 1}: error leyendo ({e})")
@@ -1120,39 +1570,66 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
                 avisos.append(f"pág. {i + 1}: ilegible")
                 continue
             
-            if d.cedula and 6 <= len(d.cedula) <= 10:
+            todos_textos.append(texto)
+            d = SimpleNamespace(**vars(d))
+            if d.cedula and 6 <= len(d.cedula) <= 10 and getattr(d, "cedula_anclada", False):
                 ultima_cedula_valida = d.cedula
-            if d.nombre and len(d.nombre.split()) >= 2 and not (set(d.nombre.upper().split()) & _PALABRAS_NO_NOMBRE):
+            elif cedula_global and len(votos_ced) == 1:
+                d.cedula, d.cedula_anclada = cedula_global, True
+            if d.nombre and len(d.nombre.split()) >= 2 and not (set(d.nombre.upper().split()) & _PALABRAS_NO_NOMBRE) and not (set(d.nombre.upper().split()) & _STOP_FALLBACK):
                 ultimo_nombre_valido = d.nombre
+            elif nombre_global and len(votos_ced) <= 1:
+                d.nombre = nombre_global
 
-            es_cert = bool(_RX_CERT.search(texto))
-            if es_cert: diag_pag.append(f"pág. {i+1}: ced={d.cedula} nom={d.nombre} fechas={d.pares} dias={d.dias_leidos} dx={d.diagnostico}")
+            es_cert = bool(_RX_CERT.search(texto)) or bool(_RX_CERT.search(ctx.asunto or ""))
             
-            acepta = es_cert or bool(d.pares and d.cedula_anclada and d.dias_leidos is not None)
+            es_cafam = "RECORD CLINICO" in texto.upper() and "CAFAM" in texto.upper()
+            es_salud_casa = "SALUD EN CASA" in texto.upper() or "EMERGENCIAS MEDICAS DOMICILIARIAS" in texto.upper()
+            es_sabana = "UNIVERSIDAD DE LA SABANA" in texto.upper()
+            es_uros = "CLINICA UROS" in texto.upper() or "CLÍNICA UROS" in texto.upper()
+            
+            if es_cert:
+                diag_pag.append(f"pág. {i+1}: ced={d.cedula} nom={d.nombre} fechas={d.pares} dias={d.dias_leidos} dx={d.diagnostico}")
+            
+            acepta = (
+                es_cert or es_cafam or es_salud_casa or es_sabana or es_uros
+                or bool(d.pares and d.cedula_anclada and d.dias_leidos is not None)
+                or bool(d.pares and d.dias_leidos is not None and (d.cedula or ultima_cedula_valida))
+            )
             
             if acepta and d.pares and (d.cedula or d.nombre or ultima_cedula_valida):
                 regs, pend = _registros_de_datos(d, texto, ctx, i, cedula_heredada=ultima_cedula_valida, nombre_heredado=ultimo_nombre_valido)
                 candidatos += regs
-                if pend: pend_all.append(f"pág. {i + 1}: {'; '.join(pend)}")
+                if pend:
+                    pend_all.append(f"pág. {i + 1}: {'; '.join(pend)}")
                 hay_cert = True
             elif es_cert:
                 textos_cert.append(texto)
                 hay_cert = True
-                if _RX_ORDEN_INCAP.search(texto) and not d.dias_leidos and not d.pares: 
+                if _RX_ORDEN_INCAP.search(texto) and not d.dias_leidos and not d.pares:
                     pend_all.append(f"pág. {i+1}: orden de incapacidad sin días legibles")
-            elif _RX_HC.search(texto): 
+            elif _RX_HC.search(texto):
                 hay_hc = True
-            elif not legible: 
+            elif not legible:
                 avisos.append(f"pág. {i + 1}: ilegible (podría ser una incapacidad)")
+
+        if not candidatos:
+            lic = _licencia_por_nacimiento(todos_textos, ctx)
+            if lic:
+                candidatos += lic
+                hay_cert = True
 
         if not candidatos and textos_cert:
             texto = "\n".join(textos_cert)
             d = _extraer_datos_cached(texto)
             regs, pend = _registros_de_datos(d, texto, ctx, 0, cedula_heredada=ultima_cedula_valida, nombre_heredado=ultimo_nombre_valido)
             candidatos += regs
-            if regs: regs[0][0].advertencias.append("Datos tomados de varias páginas")
-            elif pend: pend_all.append("documento completo: " + "; ".join(pend))
+            if regs:
+                regs[0][0].advertencias.append("Datos tomados de varias páginas")
+            elif pend:
+                pend_all.append("documento completo: " + "; ".join(pend))
 
+        candidatos = [(r, sc) for (r, sc) in candidatos if r.cedula not in _meds]
         items_dd = _deduplicar(candidatos)
         regs = [r for r, _ in items_dd]
         pdf_final = doc.tobytes(garbage=3, deflate=True)
@@ -1172,27 +1649,32 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
                 for ced in cedulas:
                     sub = fitz.open()
                     for p in range(len(doc)):
-                        if (owner[p] or primero) == ced: sub.insert_pdf(doc, from_page=p, to_page=p)
+                        if (owner[p] or primero) == ced:
+                            sub.insert_pdf(doc, from_page=p, to_page=p)
                     b64 = base64.b64encode(sub.tobytes(garbage=3, deflate=True)).decode()
                     sub.close()
                     for r in regs:
-                        if r.cedula == ced: r.pdf_base64 = b64
+                        if r.cedula == ced:
+                            r.pdf_base64 = b64
             res.registros, res.es_incapacidad, res.exito = regs, True, True
         else:
             motivo = "; ".join(pend_all)
-            if not motivo: 
+            if not motivo:
                 motivo = ("Solo historia clínica, falta el certificado de incapacidad" if hay_hc and not hay_cert else "No se detectó una incapacidad")
-            if diag_pag: motivo += " | " + " ; ".join(diag_pag)
+            if diag_pag:
+                motivo += " | " + " ; ".join(diag_pag)
             res.error = "No se reconoció bien: " + motivo
     except Exception as e:
         logger.exception("Error procesando correo")
         res.error = str(e)
     finally:
         if doc is not None:
-            try: doc.close()
-            except Exception: pass
+            try: 
+                doc.close()
+            except Exception: 
+                pass
     return res
-
+  
 def _fecha_causacion(fecha_inicio: str) -> str:
     d = datetime.strptime(fecha_inicio, "%Y-%m-%d")
     return d.replace(day=calendar.monthrange(d.year, d.month)[1]).strftime("%Y-%m-%d")
