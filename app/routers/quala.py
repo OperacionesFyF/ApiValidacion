@@ -24,16 +24,16 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, File, Form, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageFilter
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 import pytesseract  
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
-_WIN_TESS = r'C:\Users\Public\Tesseract-OCR\tesseract.exe'
+_WIN_TESS = r'C:\Users\dell\AppData\Local\Tesseract-OCR\tesseract.exe'
 if os.name == "nt" and os.path.exists(_WIN_TESS):
     pytesseract.pytesseract.tesseract_cmd = _WIN_TESS
-    os.environ.setdefault('TESSDATA_PREFIX', r'C:\Users\Public\Tesseract-OCR\tessdata')
+    os.environ.setdefault('TESSDATA_PREFIX', r'C:\Users\dell\AppData\Local\Tesseract-OCR\tessdata')
 
 try:
     import pymupdf as fitz
@@ -56,7 +56,8 @@ _db_lock = threading.Lock()
 
 _OCR_POOL = ThreadPoolExecutor(max_workers=4)
 
-_NITS_EMPLEADOR = {"860074450"}
+# NITs que nunca son cédula de paciente (Quala, Sura, Salud Total, Colsubsidio, Virrey Solís, La Ermita, IPS)
+_NITS_EMPLEADOR = {"860074450", "800088702", "800130907", "860007336", "899999032", "900491883", "900632859"}
 NIT_QUALA = "860074450"
 EXIGIR_CEDULA_ANCLADA = False 
 REORDENAR_APELLIDOS_PRIMERO = True
@@ -213,28 +214,34 @@ def _sin_dias_leidos(t: str) -> bool:
         _cache_put(_sind_cache, k, v)
     return v
 
-_PAL_COMUN = set("DE LA EL EN POR CON LOS LAS DEL QUE FECHA PACIENTE DIAS NOMBRE DOCUMENTO INCAPACIDAD DIAGNOSTICO TIPO PARA SERVICIO SALUD HISTORIA CLINICA SIN ANTECEDENTES ANTECEDENTES EXAMEN FISICO PROF DATOS REGISTRO MEDICO CERTIFICADO IDENTIFICACION NUMERO REGISTRO CIVIL NACIMIENTO DECLARANTE COLOMBIA REPUBLICA TESTIGO APELLIDOS NOMBRES COMPLETOS ESTADO ORGANIZACION ELECTORAL OFICINA FIRMA MUNICIPIO DEPARTAMENTO NACIDO VIVO".split())
+_PAL_COMUN = set((
+    "DE LA EL EN POR CON LOS LAS DEL QUE FECHA PACIENTE DIAS NOMBRE DOCUMENTO INCAPACIDAD DIAGNOSTICO TIPO PARA SERVICIO SALUD HISTORIA CLINICA SIN ANTECEDENTES ANTECEDENTES EXAMEN FISICO PROF DATOS REGISTRO MEDICO CERTIFICADO IDENTIFICACION NUMERO REGISTRO CIVIL NACIMIENTO DECLARANTE COLOMBIA REPUBLICA TESTIGO APELLIDOS NOMBRES COMPLETOS ESTADO ORGANIZACION ELECTORAL OFICINA FIRMA MUNICIPIO DEPARTAMENTO NACIDO VIVO "
+    "AFILIADO INICIO DURACION ORIGEN ENFERMEDAD GENERAL PROFESIONAL RESPONSABLE PRINCIPAL EMPLEADOR TRABAJADOR NOVIEMBRE AMBULATORIO MODALIDAD PRESTACION CLASIFICACION IPS LICENCIA"
+).split())
+
+def _sin_acentos(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
 
 def _score_rot(img, rot: int) -> int:
     im = img.rotate(-rot, expand=True, fillcolor=255) if rot else img
     try:
-        txt = pytesseract.image_to_string(im, lang="spa+eng", config="--oem 1 --psm 6", timeout=15) or ""
+        txt = pytesseract.image_to_string(im, lang="spa+eng", config="--oem 1 --psm 6", timeout=25) or ""
     except Exception:
         return 0
     w = re.findall(r"[A-Za-zÁÉÍÓÚáéíóúñÑ]+", txt)
-    return sum(1 for x in w if len(x) >= 3 and x.upper() in _PAL_COMUN)
+    return sum(1 for x in w if len(x) >= 3 and _sin_acentos(x.upper()) in _PAL_COMUN)
 
 def _rotacion_necesaria(img) -> int:
     chico = img.copy()
-    chico.thumbnail((1100, 1100))
-    sc = {0: _score_rot(chico, 0)}
-    if sc[0] < 25:
-        sc[180] = _score_rot(chico, 180)
-        if max(sc.values()) < 25:
-            sc[90] = _score_rot(chico, 90)
-            sc[270] = _score_rot(chico, 270)
+    chico.thumbnail((1600, 1600))
+    s0 = _score_rot(chico, 0)
+    if s0 >= 25:
+        return 0
+    sc = {0: s0}
+    for r in (180, 90, 270):
+        sc[r] = _score_rot(chico, r)
     mejor = max(sc, key=lambda r: sc[r])
-    if mejor != 0 and sc[mejor] < max(8, sc[0] * 1.5):
+    if mejor != 0 and sc[mejor] < max(6, sc[0] * 1.5):
         return 0
     return mejor
 
@@ -246,8 +253,10 @@ def _ocr_pagina_variantes(page, max_variantes: int = 2, info: Optional[dict] = N
     combos = [
         (base, "auto", "--psm 6"),
         (base, "prep", "--psm 6"),
+        (base, "up", "--psm 6"),
         (300, "auto", "--psm 6"),
         (base, "gris", ""),
+        (300, "prep", "--psm 4"),
     ]
     try:
         for dpi, modo, cfg in combos[desde:max_variantes]:
@@ -263,6 +272,10 @@ def _ocr_pagina_variantes(page, max_variantes: int = 2, info: Optional[dict] = N
                     g = renders[dpi]
                     if modo == "prep": renders[key] = _preprocesar(g)
                     elif modo == "auto": renders[key] = ImageOps.autocontrast(g, cutoff=2)
+                    elif modo == "up":
+                        w0, h0 = g.size
+                        g2 = g.resize((int(w0 * 1.5), int(h0 * 1.5)), Image.LANCZOS).filter(ImageFilter.SHARPEN)
+                        renders[key] = ImageOps.autocontrast(g2, cutoff=2)
                     elif modo == "pil":
                         try: renders[key] = _preprocesar_pil(g)
                         except Exception: renders[key] = g
@@ -484,7 +497,7 @@ _PATRONES_DIAS = [
     r'Duraci[oó]n\s*:?\s*(\d{1,3})\b',
     r'incapacitad[oa]\s+por\s+(\d{1,3})\s+d[ií]as?',
     r'Se\s+incapacita\s+por\s+(\d{1,3})\s+d[ií]as?',
-    r'\((\d{1,3})\)\s*d[ií]as',
+    r'\((\d{1,3})\)\s*d[ií]as(?!\s+del\s+mes)',
 ]
 
 def _extraer_dias_generico(t: str) -> Optional[int]:
@@ -861,12 +874,155 @@ def _extraer_datos_uros(t: str):
     return g
 
 
+# ---------------------------------------------------------------------
+# NUEVOS EXTRACTORES: EPS Sura, Clínica La Ermita, Salud Total (P#)
+# ---------------------------------------------------------------------
+_MES_NOMBRES_RX = r'(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE)'
+
+def _fecha_dmy(d, mes, y) -> Optional[str]:
+    try:
+        return datetime(int(y), _MESES[mes.lower()], int(d)).strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+def _dx_etiquetado(t: str) -> Optional[str]:
+    m = re.search(r'(?i:Diagn[oó]stico\s+principal)\s*[:\-]?\s*([A-Z][0-9OIl]{2,3}[A-Z0-9]?)(?![A-Za-z0-9])', t)
+    return _norm_dx(m.group(1)) if m and re.search(r'\d', m.group(1)) else None
+
+def _extraer_datos_sura(t: str):
+    """EPS Sura: 'CERTIFICADO DE INCAPACIDAD / LICENCIA'. Tabla con fecha en letras
+    ('MIÉRCOLES 18 DE / NOVIEMBRE DE 2026') que el OCR parte en dos renglones."""
+    t = _limpiar_texto(t)
+    g = _extraer_datos_generico(t, extra_excluir=("800088702",))
+
+    m = re.search(r'Afiliado\s*[|:]?\s*(?:CC|TI|CE|PEP|PPT|PA|RC)\s*[-:.]?\s*(\d{6,11})', t, re.I)
+    if m:
+        g.cedula, g.cedula_anclada = _dig(m.group(1)), True
+        rest = t[m.end(1):]
+        k = len(rest) - len(rest.lstrip(' \t|!¡-:'))
+        nom = _leer_nombre_desde(t, m.end(1) + k, minimo=2)
+        if nom:
+            linea, _, sig = rest[k:].partition("\n")
+            ms = re.match(r'\s*([A-ZÁÉÍÓÚÑ]{4,})\s*(?:\n|$)', sig)   # apellido partido en otra línea
+            if ms and "IPS" in linea and ms.group(1) not in _STOP_FALLBACK:
+                nom += " " + ms.group(1)
+            g.nombre = nom
+
+    dx = _dx_etiquetado(t)
+    if dx: g.diagnostico = dx
+
+    mi = re.search(r'Fecha\s+Inicio\D{0,25}?(\d{1,2})\s+DE\b', t, re.I)
+    mf = re.search(r'Fecha\s+Fin\b\D{0,25}?(\d{1,2})\s+DE\b', t, re.I)
+    mys = re.findall(_MES_NOMBRES_RX + r'\s+DE\s+(20\d{2})', t, re.I)   # en orden: inicio, fin
+
+    dias = None
+    md = re.search(r'Duraci[oó]n\s*[:\-]?\s*(\d{1,3})\s*[-–]', t, re.I)
+    if md: dias = int(md.group(1))
+    else:
+        md = re.search(r'Duraci[oó]n\D{0,10}(' + _NUM_PALABRA_RX + r')\b', t, re.I)
+        if md: dias = _NUM_PALABRA.get(md.group(1).upper())
+
+    fi = ff = None
+    if mys and (mi or mf):
+        mes_i, y_i = mys[0]
+        mes_f, y_f = mys[1] if len(mys) > 1 else mys[0]
+        if mi: fi = _fecha_dmy(mi.group(1), mes_i, y_i)
+        if mf: ff = _fecha_dmy(mf.group(1), mes_f, y_f)
+        try:
+            if fi and not ff and dias: ff = (datetime.strptime(fi, "%Y-%m-%d") + timedelta(days=dias - 1)).strftime("%Y-%m-%d")
+            if ff and not fi and dias: fi = (datetime.strptime(ff, "%Y-%m-%d") - timedelta(days=dias - 1)).strftime("%Y-%m-%d")
+        except Exception: pass
+    if fi and ff:
+        g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+    if dias:
+        g.dias_totales = g.dias_leidos = dias
+    return g
+
+def _fecha_corta(s: str) -> Optional[str]:
+    """dd/mm/yy o dd/mm/yyyy."""
+    m = re.match(r'\s*(\d{1,2})/(\d{1,2})/(\d{2,4})\s*$', s or "")
+    if not m: return None
+    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if y < 100: y += 2000
+    try: return datetime(y, mo, d).strftime("%Y-%m-%d")
+    except ValueError: return None
+
+def _extraer_datos_ermita(t: str):
+    """Clínica La Ermita: fechas con año de 2 dígitos (17/11/26) y datos repetidos (original + copia)."""
+    t = _limpiar_texto(t)
+    g = _extraer_datos_generico(t)
+
+    pares = Counter()
+    for m in re.finditer(r'Fecha\s+Inicio\s*:?\s*(\d{1,2}/\d{1,2}/\d{2,4})\s+Fecha\s+Fin\s*:?\s*(\d{1,2}/\d{1,2}/\d{2,4})', t, re.I):
+        a, b = _fecha_corta(m.group(1)), _fecha_corta(m.group(2))
+        if a and b: pares[(a, b)] += 1
+    if pares:
+        fi, ff = pares.most_common(1)[0][0]
+        g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+        if g.dias_leidos is None:
+            g.dias_totales = g.dias_leidos = _dias_entre(fi, ff)
+
+    # Cédula del paciente: 'CC 114... Edad' + 'Historia Clinica 114...' (hasta 4 lecturas); NO la del médico
+    cands = re.findall(r'\bCC\s*[-:]?\s*(\d{6,11})\s+Edad', t, re.I) + re.findall(r'Historia\s+Cl[ií]nica\s*:?\s*(\d{6,11})', t, re.I)
+    ced, _ = _consenso_cedula([_dig(c) for c in cands])
+    if ced: g.cedula, g.cedula_anclada = ced, True
+
+    nombres = _nombres_tras(r'\bNombre\s*:\s*', t)
+    if nombres: g.nombre = Counter(nombres).most_common(1)[0][0]
+
+    m = re.search(r'(?i:Diagn[oó]stico\s+Principal)\s*:\s*([A-Z][0-9OIlGgSsXx]{2,3})', t)
+    if m: g.diagnostico = _fix_dx_ocr(m.group(1))
+    return g
+
+def _extraer_datos_salud_total_p(t: str):
+    """Salud Total 'Certificado de incapacidad general generado por IPS' (No. P1796...).
+    Fechas en MM/DD/YYYY; nombre bajo 'DATOS GENERALES'."""
+    t = _limpiar_texto(t)
+    g = _extraer_datos_generico(t, extra_excluir=("860074450",))
+
+    m = re.search(r'Identificaci[oó]n\W{0,3}Historia\s+Cl[ií]nica\s*\n?\s*(\d{6,11})', t, re.I)
+    if m: g.cedula, g.cedula_anclada = _dig(m.group(1)), True
+
+    nom = None
+    mg = re.search(r'DATOS\s+GENERALES\s*\n?\s*Nombre\s*\n?\s*', t, re.I)
+    if mg: nom = _leer_nombre_desde(t, mg.end(), 2)
+    if not nom:
+        nom = next((n for n in _nombres_tras(r'\bNombre\s*', t) if "QUALA" not in n), None)
+    if nom: g.nombre = nom
+
+    def _mdy(a, b, y):
+        a, b = int(a), int(b)
+        mm, dd = (b, a) if a > 12 else (a, b)    # normal: MM/DD; si el 1.º >12 es DD/MM
+        try: return datetime(int(y), mm, dd).strftime("%Y-%m-%d")
+        except ValueError: return None
+
+    mi = re.search(r'Fecha\s+Inicio\s*(\d{1,2})/(\d{1,2})/(20\d{2})', t, re.I)
+    mf = re.search(r'Fecha\s+Final\s*(\d{1,2})/(\d{1,2})/(20\d{2})', t, re.I)
+    if mi and mf:
+        fi, ff = _mdy(*mi.groups()), _mdy(*mf.groups())
+        if fi and ff: g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+    md = re.search(r'Dias\s+Totales\s*(\d{1,3})\b', t, re.I)
+    if md: g.dias_totales = g.dias_leidos = int(md.group(1))
+
+    mx = re.search(r'(?i:Diagn[oó]stico)[^\n]{0,40}\n\s*([A-Z][0-9OIl]{2}\.?[0-9OIlXx]?)(?![A-Za-z0-9])', t)
+    if mx and re.search(r'\d', mx.group(1)): g.diagnostico = _norm_dx(mx.group(1))
+    return g
+
+
 def _extraer_datos(t: str):
     t = t or ""
     
     # Rechazar explícitamente el Registro Civil (no es incapacidad)
     if re.search(r'CERTIFICADO\s+DE\s+NACIDO\s+VIVO|REGISTRO\s+CIVIL\s+DE\s+NACIMIENTO|ANTECEDENTE\s+PARA\s+EL\s+REGISTRO', t, re.I):
         return SimpleNamespace(cedula=None, nombre=None, fecha_inicio=None, fecha_fin=None, pares=[], dias_totales=None, dias_pagar=None, diagnostico=None, numero_solicitud=None, cedula_anclada=False, dias_leidos=None)
+
+    # Formatos nuevos
+    if re.search(r'EPS\s+SURAMERICANA|INCAPACIDAD\s*/\s*LICENCIA\s+Nro|Tipo\s+de\s+prestaci[oó]n\s+econ[oó]mica', t, re.I):
+        return _extraer_datos_sura(t)
+    if re.search(r'CL[IÍ]NICA\s+LA\s+ERMITA', t, re.I):
+        return _extraer_datos_ermita(t)
+    if re.search(r'Dias\s+Totales', t, re.I) and re.search(r'DETALLES?\s+DE\s+LA\s+TRANSACCI', t, re.I):
+        return _extraer_datos_salud_total_p(t)
     
     if re.search(r'Certificado\s+de\s+Incapacidad', t, re.I) and re.search(r'D[ií]as\s+solicitados', t, re.I):
         return _extraer_datos_cafam_cert(t)
@@ -1269,7 +1425,9 @@ def _expandir_archivos(archivos, profundidad: int = 0):
         low = (nombre or "").lower()
         try:
             if isinstance(data, str): out.append((nombre, data, "txt"))
-            elif data[:5] == b"%PDF-": out.append((nombre, data, "pdf"))
+            elif b"%PDF-" in data[:1024]:
+                # PDFs con bytes basura antes de la cabecera también son válidos
+                out.append((nombre, data[data.find(b"%PDF-"):], "pdf"))
             elif zipfile.is_zipfile(io.BytesIO(data)):
                 z = zipfile.ZipFile(io.BytesIO(data))
                 names = z.namelist()
@@ -1304,7 +1462,17 @@ def _expandir_archivos(archivos, profundidad: int = 0):
                 try:
                     Image.open(io.BytesIO(data)).verify()
                     out.append((nombre, data, "img"))
-                except Exception: avisos.append(f"'{nombre}': formato no soportado")
+                except Exception:
+                    # Último recurso: que PyMuPDF intente abrirlo (xps, epub, etc.)
+                    try:
+                        dd = fitz.open(stream=data)
+                        if dd.page_count > 0:
+                            out.append((nombre, dd.convert_to_pdf(), "pdf"))
+                        else:
+                            avisos.append(f"'{nombre}': sin páginas")
+                        dd.close()
+                    except Exception:
+                        avisos.append(f"'{nombre}': formato no soportado (cabecera={data[:8]!r}, {len(data)} bytes)")
         except Exception as e: avisos.append(f"'{nombre}': no se pudo abrir ({e})")
     return out, avisos
 
@@ -1412,24 +1580,35 @@ def _leer_pagina(page):
     cands = [nativo] if _texto_nativo_util(nativo) else []
     score_nat = _puntaje_campos(nativo) if cands else 0
     info: dict = {}
+    ocr_textos: List[str] = []
     if not cands or (score_nat < 4 and page.get_images()):
         verificar_ocr()
         ocr = _ocr_pagina_variantes(page, 1, info)
+        ocr_textos = [o for o in ocr if o and o.strip()]
         if _puntaje_campos(ocr[0]) < 5:
-            extra = _ocr_pagina_variantes(page, 2, info, desde=1)
-            if extra and extra[0] and _puntaje_campos(extra[0]) > _puntaje_campos(ocr[0]): ocr = extra
+            # Páginas con pinta de certificado o cortas: más intentos; historias largas: solo 1 extra
+            n = 5 if (_RX_CERT.search(ocr[0]) or len(ocr[0]) < 1500) else 2
+            extra = _ocr_pagina_variantes(page, n, info, desde=1)
+            ocr_textos += [e for e in extra if e and e.strip() and e not in ocr_textos]
+            if ocr_textos:
+                mejor = max(ocr_textos, key=lambda x: (_puntaje_campos(x), len(x.strip())))
+                ocr = [mejor] + [x for x in ocr_textos if x is not mejor]
         if not cands or _puntaje_campos(ocr[0]) > score_nat: cands = ocr
     rot = int(info.get("rot", 0) or 0)
     if not cands: return None, "", False, rot
     texto = cands[0]
     legible = len(re.findall(r'[A-Za-zÁÉÍÓÚáéíóúñÑ]{4,}', texto)) >= 15
     d = _extraer_datos_cached(texto)
-    # Página con fechas: lecturas OCR adicionales y votación (corrige dígitos mal leídos en cédula/fechas)
-    if d is not None and d.pares and len(texto) < 9000 and (_puntaje_campos(texto) < 6 or page.get_images()):
+    sc = _puntaje_campos(texto)
+    poco = sc < 5 and (_RX_CERT.search(texto) or len(texto) < 1500)
+    # Votación entre lecturas OCR: corrige dígitos mal leídos y recupera campos faltantes
+    if d is not None and len(texto) < 9000 and ((d.pares and (sc < 6 or page.get_images())) or poco):
         try:
             verificar_ocr()
-            extra = _ocr_pagina_variantes(page, 4, info, desde=1)
-            lista = [texto] + [e for e in extra if e and e.strip() and e != texto]
+            lista = [texto] + [e for e in ocr_textos if e != texto]
+            if len(lista) < 3:
+                extra = _ocr_pagina_variantes(page, 4, info, desde=1)
+                lista += [e for e in extra if e and e.strip() and e not in lista]
             if len(lista) > 1:
                 d = _extraer_datos_votando(lista)
         except OcrNoDisponible:
