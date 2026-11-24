@@ -641,6 +641,38 @@ _MEDICO_CEDULA_PATTERNS = [
     r'M[EÉ]DICO\s+(?:GENERAL|ESPECIALISTA|CIRUJANO|TRATANTE)\s*:?\s*' + _NUM,
 ]
 
+# --- Cédula del MÉDICO (nunca debe tomarse como la del paciente) ---------------------------------
+_MEDICO_CEDULA_PATTERNS += [
+    # "Responsable: APELLIDO, NOMBRE ... Número de Identificación: N" / "Documento de Identidad: N" (con saltos de línea)
+    r'(?:Responsable|Profesional)\s*:?[^\n]{0,90}(?:\n[^\n]{0,70}){0,2}?\s*(?:N[uú]mero\s+de\s+)?(?:Identificaci[oó]n|C[eé]dula(?:\s+de\s+Ciudadan[ií]a)?|Documento\s+de\s+Identidad)\s*:?\s*(?:CC\s*[-:.]?\s*)?' + _NUM,
+    # "Número de Cédula: N Especialidad: ..." y "N Especialidad: ..." (el número que antecede a la especialidad es del médico)
+    r'N[uú]mero\s+de\s+C[eé]dula\s*:?\s*' + _NUM + r'(?=[^\n]{0,80}Especialidad)',
+    _NUM + r'\s*\n?\s*Especialidad\s*:',
+    r'Documento\s+de\s+Identidad\s*:?\s*' + _NUM + r'(?=\s*\n?\s*Especialidad)',
+    r'Tarjeta\s+Prof\w*\.?\s*#?\s*:?\s*' + _NUM,
+]
+# Palabras que delatan que un número pertenece a quien firma/atiende y no al paciente.
+_RX_CTX_MEDICO_ANTES = re.compile(r'(?:Responsable|Profesional|M[eé]dico|Firma\s+del\s+prestador|Prestador|Firmad[oa]\s+por|Dra?\.)', re.I)
+_RX_CTX_MEDICO_DESPUES = re.compile(r'^[^\n]{0,40}?(?:Especialidad|Tarjeta\s+Prof|Reg(?:istro|\.)?\s*(?:profesional|m[eé]dico|med))', re.I)
+_RX_CTX_PACIENTE = re.compile(r'paciente|afiliad|cotizante|usuari|beneficiari', re.I)
+
+def _en_contexto_medico(t: str, ini: int, fin: int) -> bool:
+    """True si el número t[ini:fin] está rodeado de etiquetas del médico (Responsable/Profesional/Especialidad...)."""
+    antes = t[max(0, ini - 110):ini]
+    if _RX_CTX_PACIENTE.search(antes[-40:]):       # etiqueta de paciente pegada al número: gana el paciente
+        return False
+    if _RX_CTX_MEDICO_DESPUES.search(t[fin:fin + 60]): return True
+    return bool(_RX_CTX_MEDICO_ANTES.search(antes))
+
+def _cedulas_medico(t: str) -> set:
+    """Todas las cédulas/registros de médicos que aparecen en el texto."""
+    out = set()
+    for pat in _MEDICO_CEDULA_PATTERNS:
+        for m in re.finditer(pat, t or "", re.IGNORECASE):
+            out.add(_dig(m.group(1)))
+    out.discard("")
+    return out
+
 _CEDULAS_MEDICOS_EXPLICITAS = {"1098682577"}
 _PATRONES_EXCLUIR_CEDULA = [
     r'NIT[.:\s]*\d+', r'Tel[eé]fono[:\s]*\d+', r'No\.?\s*\d{10,}', r'\b20\d{12,}\b', r'\b9\d{9}\b',
@@ -653,8 +685,7 @@ def _numeros_excluidos(t: str, extra=()) -> set:
     if v is not None: return v
     ex = set(_NITS_EMPLEADOR) | {_dig(str(x)) for x in extra} | _CEDULAS_MEDICOS_EXPLICITAS
     for n in re.findall(r'\b(1098\d{6})\b', t): ex.add(n)
-    for pat in _MEDICO_CEDULA_PATTERNS:
-        for m in re.finditer(pat, t, re.IGNORECASE): ex.add(_dig(m.group(1)))
+    ex |= _cedulas_medico(t)
     for m in re.finditer(r'NIT[\s.:]*([\d.]{7,})', t, re.IGNORECASE):
         d = _dig(m.group(1)); ex.add(d); ex.add(d[:9])
     for m in re.finditer(_NUM + r'\s*(?:Registro\s+M[eé]dico|Reg\.?\s*M[eé]d)', t, re.I): ex.add(_dig(m.group(1)))
@@ -668,11 +699,11 @@ def _extraer_cedula_generico(t: str, extra_excluir=()):
     for pat in _ANCLAS_CEDULA_PACIENTE:
         for m in re.finditer(pat, t, re.IGNORECASE | re.MULTILINE):
             n = _dig(m.group(1))
-            if _ok(n): return n, True
+            if _ok(n) and not _en_contexto_medico(t, m.start(1), m.end(1)): return n, True
     for pat in _ANCLAS_CEDULA_FALLBACK:
         for m in re.finditer(pat, t, re.IGNORECASE):
             n = _dig(m.group(1))
-            if _ok(n): return n, True
+            if _ok(n) and not _en_contexto_medico(t, m.start(1), m.end(1)): return n, True
     t2 = t
     for pat in _PATRONES_EXCLUIR_CEDULA: t2 = re.sub(pat, ' ', t2, flags=re.IGNORECASE)
     nums = [n for n in re.findall(r'\b\d{6,11}\b', t2) if n not in excl]
@@ -1107,10 +1138,14 @@ def _extraer_datos(t: str):
 
 def _extraer_datos_colsubsidio(t: str):
     t = _limpiar_texto(t)
-    medico = {m.group(1) for m in re.finditer(r'N[uú]mero\s+de\s+identificaci[oó]n\s*:?\s*(\d{6,11})', t, re.IGNORECASE)}
+    # En los formatos Colsubsidio "Número de identificación" es SIEMPRE el del médico (pie: Responsable/Especialidad);
+    # la del paciente va como "Número de documento".
+    medico = {m.group(1) for m in re.finditer(r'N[uú]mero\s+de\s+identificaci[oó]n\s*:?\s*(\d{6,11})', t, re.IGNORECASE)} | _cedulas_medico(t)
     g = _extraer_datos_generico(t, extra_excluir=medico)
     cands = re.findall(r'N[uú]mero\s+de\s+documento\s*:?\s*(\d{6,11})\b', t, re.IGNORECASE)
+    cands = [c for c in cands if c not in medico]
     if cands: g.cedula, g.cedula_anclada = Counter(cands).most_common(1)[0][0], True
+    elif g.cedula in medico: g.cedula, g.cedula_anclada = None, False
     nombres = _nombres_tras(r'Nombre\s+del\s+paciente\s*:?\s*', t)
     if nombres: g.nombre = Counter(nombres).most_common(1)[0][0]
     return g
@@ -1788,6 +1823,9 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
 
         _full_doc = "\n".join(lecturas[i][1] for i in lecturas if lecturas[i][1])
         _meds = {_dig(x) for x in re.findall(r'\bReg(?:istro)?\.?(?:\s+(?:profesional|m[eé]dico))?\s*[:.]\s*[^\d\n]{0,60}\n?\s*(\d{1,3}(?:[.,]\d{3}){2}|\d{6,11})', _full_doc, re.I)}
+        for _i in lecturas:
+            _meds |= _cedulas_medico(lecturas[_i][1] or "")
+        _meds.discard("")
         for _m in _meds:
             votos_ced.pop(_m, None)
         ctx.votos_ced = votos_ced
@@ -1819,6 +1857,8 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
             
             todos_textos.append(texto)
             d = SimpleNamespace(**vars(d))
+            if d.cedula and d.cedula in _meds:
+                d.cedula, d.cedula_anclada = None, False      # nunca usar la cédula de un médico como la del paciente
             if d.cedula and 6 <= len(d.cedula) <= 10 and getattr(d, "cedula_anclada", False):
                 ultima_cedula_valida = d.cedula
             elif cedula_global and len(votos_ced) == 1:
