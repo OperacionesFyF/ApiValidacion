@@ -9,6 +9,7 @@ import os
 import re
 import textwrap
 import threading
+import time
 import unicodedata
 import zipfile
 from collections import Counter
@@ -17,7 +18,7 @@ from email import policy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 
 import pymssql
 from dotenv import load_dotenv
@@ -30,10 +31,10 @@ os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 import pytesseract  
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
-_WIN_TESS = r'C:\Users\dell\AppData\Local\Tesseract-OCR\tesseract.exe'
+_WIN_TESS = r'C:\Users\Public\Tesseract-OCR\tesseract.exe'
 if os.name == "nt" and os.path.exists(_WIN_TESS):
     pytesseract.pytesseract.tesseract_cmd = _WIN_TESS
-    os.environ.setdefault('TESSDATA_PREFIX', r'C:\Users\dell\AppData\Local\Tesseract-OCR\tessdata')
+    os.environ.setdefault('TESSDATA_PREFIX', r'C:\Users\Public\Tesseract-OCR\tessdata')
 
 try:
     import pymupdf as fitz
@@ -54,19 +55,33 @@ router = APIRouter(prefix="/incapacidad", tags=["QUALA"])
 
 _db_lock = threading.Lock()
 
-_OCR_POOL = ThreadPoolExecutor(max_workers=4)
+# ---------------------------------------------------------------------
+# PRESUPUESTO DE TIEMPO (máx. 5 min por correo)
+# ---------------------------------------------------------------------
+TIEMPO_MAX = int(os.getenv("QUALA_TIEMPO_MAX", "270"))   # segundos totales por correo
+FRACCION_SUAVE = 0.55     # pasado este punto: sin reintentos de OCR ni votación
+_OCR_WORKERS = max(4, os.cpu_count() or 4)
+_OCR_POOL = ThreadPoolExecutor(max_workers=_OCR_WORKERS)
+
+def _carga_alta() -> bool:
+    """True si hay muchas páginas esperando turno en el pool de OCR (varios correos a la vez).
+    En ese caso se omiten los OCR extra de 'votación' y se limitan los reintentos."""
+    try:
+        return _OCR_POOL._work_queue.qsize() > _OCR_WORKERS * 2
+    except Exception:
+        return False
 
 # NITs que nunca son cédula de paciente (Quala, Sura, Salud Total, Colsubsidio, Virrey Solís, La Ermita, IPS)
 _NITS_EMPLEADOR = {"860074450", "800088702", "800130907", "860007336", "899999032", "900491883", "900632859"}
 NIT_QUALA = "860074450"
 EXIGIR_CEDULA_ANCLADA = False 
 REORDENAR_APELLIDOS_PRIMERO = True
-MAX_PAGINAS = 40
+MAX_PAGINAS = 120        # antes 40; ahora el límite real lo pone el tiempo
 DIAS_LICENCIA_PATERNIDAD = 14    
 DIAS_LICENCIA_MATERNIDAD = 126   
 MAX_PROFUNDIDAD = 2
 _OCR_DPI = 200        
-_OCR_TIMEOUT = 90      
+_OCR_TIMEOUT = 30      # antes 90
 
 ORIGEN_COMUN, CONT_COMUN, TRAMITE_COMUN = "1", "1", "1"
 ORIGEN_LABORAL, CONT_LABORAL, TRAMITE_LABORAL = "2", "2", "1"
@@ -222,30 +237,36 @@ _PAL_COMUN = set((
 def _sin_acentos(s: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
 
-def _score_rot(img, rot: int) -> int:
+def _score_rot(img, rot: int, deadline: float = None) -> int:
+    rest = (deadline - time.monotonic()) if deadline else 25
+    if rest < 4: return 0
     im = img.rotate(-rot, expand=True, fillcolor=255) if rot else img
     try:
-        txt = pytesseract.image_to_string(im, lang="spa+eng", config="--oem 1 --psm 6", timeout=25) or ""
+        txt = pytesseract.image_to_string(im, lang="spa+eng", config="--oem 1 --psm 6", timeout=min(15, rest)) or ""
     except Exception:
         return 0
     w = re.findall(r"[A-Za-zÁÉÍÓÚáéíóúñÑ]+", txt)
     return sum(1 for x in w if len(x) >= 3 and _sin_acentos(x.upper()) in _PAL_COMUN)
 
-def _rotacion_necesaria(img) -> int:
+def _rotacion_necesaria(img, deadline: float = None) -> int:
     chico = img.copy()
-    chico.thumbnail((1600, 1600))
-    s0 = _score_rot(chico, 0)
+    chico.thumbnail((1100, 1100))          # antes 1600: ~2x más rápido
+    s0 = _score_rot(chico, 0, deadline)
     if s0 >= 25:
         return 0
     sc = {0: s0}
     for r in (180, 90, 270):
-        sc[r] = _score_rot(chico, r)
+        sc[r] = _score_rot(chico, r, deadline)
     mejor = max(sc, key=lambda r: sc[r])
     if mejor != 0 and sc[mejor] < max(6, sc[0] * 1.5):
         return 0
     return mejor
 
-def _ocr_pagina_variantes(page, max_variantes: int = 2, info: Optional[dict] = None, desde: int = 0) -> List[str]:
+def _palabras_comunes(txt: str) -> int:
+    w = re.findall(r"[A-Za-zÁÉÍÓÚáéíóúñÑ]+", txt or "")
+    return sum(1 for x in w if len(x) >= 3 and _sin_acentos(x.upper()) in _PAL_COMUN)
+
+def _ocr_pagina_variantes(page, max_variantes: int = 2, info: Optional[dict] = None, desde: int = 0, deadline: float = None) -> List[str]:
     resultados = []
     if info is None: info = {}
     renders = info.setdefault("renders", {})
@@ -258,29 +279,55 @@ def _ocr_pagina_variantes(page, max_variantes: int = 2, info: Optional[dict] = N
         (base, "gris", ""),
         (300, "prep", "--psm 4"),
     ]
+
+    def _rest() -> float:
+        return (deadline - time.monotonic()) if deadline else _OCR_TIMEOUT
+
+    def _preparar(dpi, modo):
+        g = renders[dpi]
+        if modo == "prep": return _preprocesar(g)
+        if modo == "auto": return ImageOps.autocontrast(g, cutoff=2)
+        if modo == "up":
+            w0, h0 = g.size
+            g2 = g.resize((int(w0 * 1.5), int(h0 * 1.5)), Image.LANCZOS).filter(ImageFilter.SHARPEN)
+            return ImageOps.autocontrast(g2, cutoff=2)
+        if modo == "pil":
+            try: return _preprocesar_pil(g)
+            except Exception: return g
+        return g
+
+    def _ocr(img, cfg):
+        return pytesseract.image_to_string(img, lang="spa+eng", config=("--oem 1 " + cfg).strip(),
+                                           timeout=min(_OCR_TIMEOUT, max(4, _rest()))) or ""
+
     try:
         for dpi, modo, cfg in combos[desde:max_variantes]:
+            if _rest() < 4: break
             key = (dpi, modo)
             try:
                 if key not in renders:
                     if dpi not in renders:
                         pix = page.get_pixmap(dpi=dpi)
                         g0 = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L")
-                        if "rot" not in info: info["rot"] = _rotacion_necesaria(g0)
-                        rot = info["rot"]
-                        renders[dpi] = g0.rotate(-rot, expand=True, fillcolor=255) if rot else g0
-                    g = renders[dpi]
-                    if modo == "prep": renders[key] = _preprocesar(g)
-                    elif modo == "auto": renders[key] = ImageOps.autocontrast(g, cutoff=2)
-                    elif modo == "up":
-                        w0, h0 = g.size
-                        g2 = g.resize((int(w0 * 1.5), int(h0 * 1.5)), Image.LANCZOS).filter(ImageFilter.SHARPEN)
-                        renders[key] = ImageOps.autocontrast(g2, cutoff=2)
-                    elif modo == "pil":
-                        try: renders[key] = _preprocesar_pil(g)
-                        except Exception: renders[key] = g
-                    else: renders[key] = g
-                texto = pytesseract.image_to_string(renders[key], lang="spa+eng", config=("--oem 1 " + cfg).strip(), timeout=_OCR_TIMEOUT) or ""
+                        rot0 = info.get("rot", 0)
+                        renders[dpi] = g0.rotate(-rot0, expand=True, fillcolor=255) if rot0 else g0
+                    renders[key] = _preparar(dpi, modo)
+                if _rest() < 4: break
+                texto = _ocr(renders[key], cfg)
+                # Rotación perezosa: solo se detecta si la primera lectura parece basura.
+                # Antes se hacían hasta 4 OCR extra por página ANTES de leerla.
+                if "rot" not in info:
+                    if _palabras_comunes(texto) >= 8:
+                        info["rot"] = 0
+                    else:
+                        rot = _rotacion_necesaria(renders[dpi], deadline)
+                        info["rot"] = rot
+                        if rot:
+                            sin_rot = renders[dpi]
+                            renders.clear()
+                            renders[dpi] = sin_rot.rotate(-rot, expand=True, fillcolor=255)
+                            renders[key] = _preparar(dpi, modo)
+                            if _rest() >= 4: texto = _ocr(renders[key], cfg)
             except Exception as e:
                 logger.warning("Tesseract falló (pág. %s, dpi=%s, %s, '%s'): %s", page.number, dpi, modo, cfg, e)
                 continue
@@ -1570,7 +1617,7 @@ def _texto_nativo_util(t: str) -> bool:
     return True
 
 
-def _leer_pagina(page):
+def _leer_pagina(page, t_soft: float, t_hard: float):
     nativo = page.get_text("text") or ""
     try:
         for w in page.widgets() or []:
@@ -1583,12 +1630,14 @@ def _leer_pagina(page):
     ocr_textos: List[str] = []
     if not cands or (score_nat < 4 and page.get_images()):
         verificar_ocr()
-        ocr = _ocr_pagina_variantes(page, 1, info)
+        ocr = _ocr_pagina_variantes(page, 1, info, 0, t_hard)
         ocr_textos = [o for o in ocr if o and o.strip()]
-        if _puntaje_campos(ocr[0]) < 5:
+        # Reintentos solo mientras no se haya pasado el límite suave
+        if _puntaje_campos(ocr[0]) < 5 and time.monotonic() < t_soft:
             # Páginas con pinta de certificado o cortas: más intentos; historias largas: solo 1 extra
             n = 5 if (_RX_CERT.search(ocr[0]) or len(ocr[0]) < 1500) else 2
-            extra = _ocr_pagina_variantes(page, n, info, desde=1)
+            if _carga_alta(): n = min(n, 3)
+            extra = _ocr_pagina_variantes(page, n, info, 1, t_hard)
             ocr_textos += [e for e in extra if e and e.strip() and e not in ocr_textos]
             if ocr_textos:
                 mejor = max(ocr_textos, key=lambda x: (_puntaje_campos(x), len(x.strip())))
@@ -1602,12 +1651,13 @@ def _leer_pagina(page):
     sc = _puntaje_campos(texto)
     poco = sc < 5 and (_RX_CERT.search(texto) or len(texto) < 1500)
     # Votación entre lecturas OCR: corrige dígitos mal leídos y recupera campos faltantes
-    if d is not None and len(texto) < 9000 and ((d.pares and (sc < 6 or page.get_images())) or poco):
+    # (solo si queda tiempo antes del límite suave)
+    if d is not None and len(texto) < 9000 and time.monotonic() < t_soft and ((d.pares and (sc < 6 or page.get_images())) or poco):
         try:
             verificar_ocr()
             lista = [texto] + [e for e in ocr_textos if e != texto]
-            if len(lista) < 3:
-                extra = _ocr_pagina_variantes(page, 4, info, desde=1)
+            if len(lista) < 3 and not _carga_alta():
+                extra = _ocr_pagina_variantes(page, 4, info, 1, t_hard)
                 lista += [e for e in extra if e and e.strip() and e not in lista]
             if len(lista) > 1:
                 d = _extraer_datos_votando(lista)
@@ -1619,10 +1669,12 @@ def _leer_pagina(page):
 
 
 
-def _leer_pagina_worker(pdf: bytes, i: int):
+def _leer_pagina_worker(pdf: bytes, i: int, t_soft: float, t_hard: float):
+    if time.monotonic() >= t_hard:
+        return (None, "", False, 0)          # ni lo intenta si ya no hay tiempo
     d = fitz.open(stream=pdf, filetype="pdf")
     try: 
-        return _leer_pagina(d[i])
+        return _leer_pagina(d[i], t_soft, t_hard)
     finally: 
         d.close()
 
@@ -1673,6 +1725,11 @@ def _licencia_por_nacimiento(textos: List[str], ctx):
 
 
 def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", password: str = "", fecha_recepcion: str = "") -> ResultadoQuala:
+    # Presupuesto de tiempo: el reloj corre desde que entra el correo
+    t0 = time.monotonic()
+    t_hard = t0 + TIEMPO_MAX
+    t_soft = t0 + TIEMPO_MAX * FRACCION_SUAVE
+
     _extr_cache.clear()
     _punt_cache.clear()
     _excl_cache.clear()
@@ -1701,23 +1758,34 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
         textos_cert, hay_hc, hay_cert = [], False, False
 
         n_leer = min(len(doc), MAX_PAGINAS)
-        futs = [_OCR_POOL.submit(_leer_pagina_worker, pdf, i) for i in range(n_leer)]
+        futs = [_OCR_POOL.submit(_leer_pagina_worker, pdf, i, t_soft, t_hard) for i in range(n_leer)]
 
         # Pre-pasada: votación de cédula/nombre entre todas las páginas (solo cédulas ancladas)
         votos_ced, votos_nom, lecturas = Counter(), Counter(), {}
+        sin_leer = []
         for i in range(n_leer):
             try:
-                lecturas[i] = futs[i].result()
+                lecturas[i] = futs[i].result(timeout=max(1, t_hard - time.monotonic() + 15))
             except OcrNoDisponible:
                 raise
+            except FutTimeout:
+                futs[i].cancel()
+                lecturas[i] = (None, "", False, 0)
+                sin_leer.append(i + 1)
             except Exception:
                 lecturas[i] = (None, "", False, 0)
+            if lecturas[i][0] is None and not lecturas[i][1] and time.monotonic() >= t_hard:
+                sin_leer.append(i + 1)
             d_pre = lecturas[i][0]
             if d_pre is None: continue
             if d_pre.cedula and 6 <= len(d_pre.cedula) <= 10 and getattr(d_pre, "cedula_anclada", False):
                 votos_ced[d_pre.cedula] += 3 if re.search(r'Datos\s+de\s+Identificaci|Identificaci[oó]n\s+Sexo', lecturas[i][1], re.I) else 1
             if d_pre.nombre and len(d_pre.nombre.split()) >= 2 and not (set(d_pre.nombre.upper().split()) & _PALABRAS_NO_NOMBRE) and not (set(d_pre.nombre.upper().split()) & _STOP_FALLBACK):
                 votos_nom[" ".join(d_pre.nombre.split())] += 1
+
+        if sin_leer:
+            avisos.append("Páginas sin leer por límite de tiempo (revisar manualmente): " + ", ".join(map(str, sorted(set(sin_leer)))))
+
         _full_doc = "\n".join(lecturas[i][1] for i in lecturas if lecturas[i][1])
         _meds = {_dig(x) for x in re.findall(r'\bReg(?:istro)?\.?(?:\s+(?:profesional|m[eé]dico))?\s*[:.]\s*[^\d\n]{0,60}\n?\s*(\d{1,3}(?:[.,]\d{3}){2}|\d{6,11})', _full_doc, re.I)}
         for _m in _meds:
@@ -1842,6 +1910,8 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
                 motivo = ("Solo historia clínica, falta el certificado de incapacidad" if hay_hc and not hay_cert else "No se detectó una incapacidad")
             if diag_pag:
                 motivo += " | " + " ; ".join(diag_pag)
+            if sin_leer:
+                motivo += " | Hubo páginas sin leer por límite de tiempo"
             res.error = "No se reconoció bien: " + motivo
     except Exception as e:
         logger.exception("Error procesando correo")
@@ -1852,6 +1922,7 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
                 doc.close()
             except Exception: 
                 pass
+        logger.info("Correo '%s' procesado en %.1f s", (asunto or "correo")[:60], time.monotonic() - t0)
     return res
   
 def _fecha_causacion(fecha_inicio: str) -> str:
