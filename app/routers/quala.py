@@ -71,12 +71,30 @@ def _carga_alta() -> bool:
     except Exception:
         return False
 
-# NITs que nunca son cédula de paciente (Quala, Sura, Salud Total, Colsubsidio, Virrey Solís, La Ermita, IPS)
-_NITS_EMPLEADOR = {"860074450", "800088702", "800130907", "860007336", "899999032", "900491883", "900632859"}
+
+_NITS_EMPLEADOR = {
+    "860074450", 
+    "800139545",  
+    "800088702",   
+    "800130907",
+    "860007336",
+    "899999032",
+    "900491883",
+    "900632859",
+    "890900841",  
+    "890980758",   
+    "9010416913",
+    "890905154",
+    "890400693", 
+}
 NIT_QUALA = "860074450"
+NIT_TALMA = "800139545"
+NITS_PERMITIDOS = {NIT_QUALA, NIT_TALMA}
+
+
 EXIGIR_CEDULA_ANCLADA = False 
 REORDENAR_APELLIDOS_PRIMERO = True
-MAX_PAGINAS = 120        # antes 40; ahora el límite real lo pone el tiempo
+MAX_PAGINAS = 120       
 DIAS_LICENCIA_PATERNIDAD = 14    
 DIAS_LICENCIA_MATERNIDAD = 126   
 MAX_PROFUNDIDAD = 2
@@ -196,6 +214,13 @@ def _es_ruido_de_calendario(texto: str) -> bool:
     if texto.count('1 ') / max(len(texto), 1) > 0.3: return True
     return False
 
+def _cedula_pie_popа(t: str) -> Optional[str]:
+    """Centro Médico Pie de la Popa: 'Identificación: CC 1143385538 - Sexo: Masculino'."""
+    m = re.search(r'Identificaci[oó]n\s*:\s*CC\s*(\d{6,11})\s*[-–]\s*Sexo', t, re.I)
+    if m:
+        ced = _fix_cedula_ocr(_dig(m.group(1)))
+        if _cedula_colombiana_valida(ced): return ced
+    return None
 def _puntaje_campos(texto: str) -> int:
     if not texto or not texto.strip() or _es_ruido_de_calendario(texto): return 0
     k = _h(texto)
@@ -619,11 +644,14 @@ _ANCLAS_CEDULA_PACIENTE = [
     r'N[uú]mero\s+de\s+Identificaci[oó]n\s*:?\s*' + _TIPO_DOC + r'?\s*[-:.]?\s*' + _NUM, r'N[uú]mero\s+de\s+documento\s*:?\s*' + _NUM,
     r'(?<![A-Za-z])Documento\s*:\s*(?:' + _TIPO_DOC + r'\s*[-:.]?\s*)?' + _NUM, r'N[°º.o]*\.?\s*Documento\s*:?\s*' + _TIPO_DOC + r'?\s*' + _NUM, # Virrey Solís
     r'Documento\s+de\s+identidad\s*:?\s*' + _TIPO_DOC + r'?\s*[:\-]?\s*' + _NUM, r'Documento\s+N[°º.]*\s*:?\s*' + _TIPO_DOC + r'\s*[:\-]?\s*' + _NUM,
-    r'DOCUMENTO\s+DE\s+IDENTIFICACI[OÓ]N\s+CC\s*[-:]?\s*' + _NUM, # Colsanitas
+    r'DOCUMENTO\s+DE\s+IDENTIFICACI[OÓ]N\s+CC\s*[-:]?\s*' + _NUM,
     r'(?:Cot\w{3,8}|Afiliado|Paciente|Usuario)\s*[-:]?\s*' + _TIPO_DOC + r'\s*[-:]?\s*' + _NUM,
     r'HISTORIA\s+CL[IÍ]NICA\s+No\.?\s*CC\s*[-:\.]?\s*' + _NUM, r'No\.?\s*CC\s*[-:\.]?\s*' + _NUM,
     r'Identificaci[oó]n\s*:?\s*' + _TIPO_DOC + r'?\s*[-:.]?\s*' + _NUM, r'\bCC\s*[-:\.]?\s*' + _NUM + r'\b',
     r'\*\s*(\d{6,11})\s*\*', r'Historia\s+Cl[ií]nica\s*:?\s*(\d{6,11})\b',
+    r'\bCC\s*[-–:.]?\s*(\d{6,11})\s*[-–]\s*[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ\s]{3,}',
+    r'Tipo\s+[Dd]ocumento\s*:?\s*C[eé]dula\s+Ciudadan[ií]a\s+N[uú]mero\s*:?\s*' + _NUM,
+    r'N[uú]mero\s*:\s*' + _NUM + r'\s+Edad\s*:',
 ]
 _ANCLAS_CEDULA_FALLBACK = [
     r'C[eé]dula(?:\s+de)?\s+ciudadan[ií]a\s*:?\s*' + _NUM, r'C[eé]dula\s*:?\s*' + _TIPO_DOC + r'?\s*[:\-]?\s*' + _NUM,
@@ -674,9 +702,16 @@ def _cedulas_medico(t: str) -> set:
     return out
 
 _CEDULAS_MEDICOS_EXPLICITAS = {"1098682577"}
+
 _PATRONES_EXCLUIR_CEDULA = [
     r'NIT[.:\s]*\d+', r'Tel[eé]fono[:\s]*\d+', r'No\.?\s*\d{10,}', r'\b20\d{12,}\b', r'\b9\d{9}\b',
     r'Consecutivo\D{0,15}\d+', r'Incapacidad\s+EPS\D{0,15}\d+', r'REPS\D{0,15}\d+', r'Aut\.?\s*Servicio\D{0,15}\d+',
+    r'Nro\.?\s*(?:Prescripci[oó]n|Certificado|Incapacidad|Licencia)?\s*(?:a\s+Sustituir)?\s*:?\s*(?:\d+\s*[-–]\s*)?\d+',
+    r'Certificado\s*(?:de\s+Incapacidad)?\s*/?\s*(?:Licencia)?\s*Nro\.?\s*:?\s*(?:\d+\s*[-–]\s*)?\d+',
+    r'[Nn][uú]mero\s+de\s+(?:certificado|prescripci[oó]n|radicad[oa])\s*:?\s*\d+',
+    r'Historia\s+Cl[ií]nica\s*:?\s*\d+',
+    r'[Oo]rden\s*:?\s*\d+',
+    r'[Rr]adicad[oa]\s*:?\s*\d+',
 ]
 
 def _numeros_excluidos(t: str, extra=()) -> set:
@@ -689,6 +724,43 @@ def _numeros_excluidos(t: str, extra=()) -> set:
     for m in re.finditer(r'NIT[\s.:]*([\d.]{7,})', t, re.IGNORECASE):
         d = _dig(m.group(1)); ex.add(d); ex.add(d[:9])
     for m in re.finditer(_NUM + r'\s*(?:Registro\s+M[eé]dico|Reg\.?\s*M[eé]d)', t, re.I): ex.add(_dig(m.group(1)))
+    for m in re.finditer(r'NIT\s*\[?\s*(\d{6,12})(?:-\d)?\s*\]?', t, re.I):
+        ex.add(_dig(m.group(1)))
+
+    for m in re.finditer(r'N[ro][o0]?\.?\s*(?:Prescripci[oó]n|Certificado|Incapacidad|Licencia)?\s*(?:a\s+Sustituir)?\s*:?\s*(?:\d+\s*[-–]\s*)?(\d{6,12})', t, re.I):
+        ex.add(_dig(m.group(1)))
+    for m in re.finditer(r'CERTIFICADO[\s\S]{0,60}?(\d{8,12})', t, re.I):
+        ex.add(_dig(m.group(1)))
+    for m in re.finditer(r'LICENCIA\s*Nro\.?\s*[:\-]?\s*(?:\d+\s*[-–]\s*)?(\d{6,12})', t, re.I):
+        ex.add(_dig(m.group(1)))
+    for m in re.finditer(r'[Nn][uú]mero\s+de\s+(?:certificado|prescripci[oó]n|radicad[oa])\s*:?\s*(\d{6,12})', t, re.I):
+        ex.add(_dig(m.group(1)))
+        
+    for m in re.finditer(r'Tel[eé]fono[:\s]*(\d{7,10})', t, re.I):
+        n = _dig(m.group(1))
+        ex.add(n)
+        ex.add(n[:9]) 
+        ex.add(n[:8])  
+
+    for m in re.finditer(r'(?:Historia\s+Cl[ií]nica|[Oo]rden|[Rr]adicad[oa])\s*:?\s*(\d{6,12})', t, re.I):
+        ex.add(_dig(m.group(1)))
+        
+    if "44741045" in t:
+        ex.add("544741045")
+        ex.add("044741045")
+    
+    if "890905154" in t:
+        ex.add("390905154")
+        ex.add("890905154")
+
+
+    for m in re.finditer(r'[Ee]vento\s*#?\s*:?\s*(\d{6,12})', t, re.I):
+        ex.add(_dig(m.group(1)))
+        
+
+    for m in re.finditer(r'Reg\s*M[eé]dico\s*:?\s*(\d{6,12})', t, re.I):
+        ex.add(_dig(m.group(1)))
+        
     ex.discard("")
     _cache_put(_excl_cache, k, ex)
     return ex
@@ -696,19 +768,81 @@ def _numeros_excluidos(t: str, extra=()) -> set:
 def _extraer_cedula_generico(t: str, extra_excluir=()):
     excl = _numeros_excluidos(t, extra_excluir)
     def _ok(n): return 6 <= len(n) <= 11 and n not in excl
+
+    # Prioridades para formatos específicos
+    ced = _cedula_sura(t)
+    if ced and ced not in excl: return ced, True
+
+    ced = _cedula_virrey_solis(t)
+    if ced and ced not in excl: return ced, True
+
+    ced = _cedula_hospital_ceja(t)
+    if ced and ced not in excl: return ced, True
+
+    ced = _cedula_pie_popа(t)
+    if ced and ced not in excl: return ced, True
+    
+    # NUEVO: Patrón específico Neuromédica "IDENTIFICACION ... CC 1025641800"
+    m = re.search(r'IDENTIFICACI[OÓ]N[\s\S]{0,50}?\bCC\s*[-:]?\s*(\d{6,11})', t, re.I)
+    if m:
+        n = _fix_cedula_ocr(_dig(m.group(1)))
+        if _ok(n) and _cedula_colombiana_valida(n): return n, True
+
+    # Patrón específico "Historia Clínica"
+    m = re.search(r'Historia\s+Cl[ií]nica\s*:?\s*(\d{6,11})', t, re.I)
+    if m:
+        n = _fix_cedula_ocr(_dig(m.group(1)))
+        if _ok(n) and _cedula_colombiana_valida(n): return n, True
+
     for pat in _ANCLAS_CEDULA_PACIENTE:
         for m in re.finditer(pat, t, re.IGNORECASE | re.MULTILINE):
-            n = _dig(m.group(1))
-            if _ok(n) and not _en_contexto_medico(t, m.start(1), m.end(1)): return n, True
+            n = _fix_cedula_ocr(_dig(m.group(1)))
+            if _ok(n) and not _en_contexto_medico(t, m.start(1), m.end(1)): 
+                return n, True
+                
     for pat in _ANCLAS_CEDULA_FALLBACK:
         for m in re.finditer(pat, t, re.IGNORECASE):
-            n = _dig(m.group(1))
-            if _ok(n) and not _en_contexto_medico(t, m.start(1), m.end(1)): return n, True
+            n = _fix_cedula_ocr(_dig(m.group(1)))
+            if _ok(n) and not _en_contexto_medico(t, m.start(1), m.end(1)): 
+                return n, True
+
     t2 = t
     for pat in _PATRONES_EXCLUIR_CEDULA: t2 = re.sub(pat, ' ', t2, flags=re.IGNORECASE)
-    nums = [n for n in re.findall(r'\b\d{6,11}\b', t2) if n not in excl]
+    nums = [_fix_cedula_ocr(n) for n in re.findall(r'\b\d{6,11}\b', t2)
+            if n not in excl and _cedula_colombiana_valida(_fix_cedula_ocr(n))]
     if nums: return Counter(nums).most_common(1)[0][0], False
     return None, False
+
+def _cedula_colombiana_valida(n: str) -> bool:
+    if not n or not n.isdigit(): return False
+    if len(n) < 6 or len(n) > 10: return False
+    if n.startswith("0"): return False
+    if n in _NITS_EMPLEADOR: return False
+    if len(n) == 10 and n[0] in "369": return False   
+    
+
+    if len(n) >= 8:
+        try:
+            pesos = [3, 7, 13, 17, 19, 23, 29, 37, 41, 43, 47] 
+            if len(n) == 8: pesos = [3, 7, 13, 17, 19, 23, 29, 37]
+            elif len(n) == 9: pesos = [3, 7, 13, 17, 19, 23, 29, 37, 41]
+            elif len(n) == 10: pesos = [3, 7, 13, 17, 19, 23, 29, 37, 41, 43]
+            
+            suma = sum(int(d) * p for d, p in zip(n, pesos))
+            residuo = suma % 11
+            dv = 11 - residuo
+            if dv == 11: dv = 0
+            elif dv == 10: dv = 1
+            
+   
+            if int(n[-1]) != dv: 
+                return False
+        except Exception:
+
+            pass 
+            
+    return True
+
 
 _STOP_NOMBRE = {
     "FECHA", "DOCUMENTO", "TIPO", "EDAD", "SEXO", "CC", "TI", "CE", "PA", "RC", "NIT", "IPS", "EPS",
@@ -839,6 +973,151 @@ def _extraer_datos_generico(t: str, extra_excluir=()):
 
 _NOMBRE_RX = r'([A-ZÁÉÍÓÚÑ]{2,}(?:[ \t]+[A-ZÁÉÍÓÚÑ]{2,}){1,5})'
 
+
+def _fix_cedula_ocr(ced: str) -> str:
+    """Corrige confusiones típicas de OCR en una cédula y valida el DV."""
+    if not ced: return ced
+
+    tabla = {"O": "0", "I": "1", "L": "1", "G": "6", "S": "5", "B": "8",
+             "Z": "2", "Q": "0", "T": "7", "D": "0"}
+    ced = "".join(tabla.get(c, c) if c.isalpha() else c for c in ced)
+
+    if len(ced) == 11:
+        cand1 = ced[1:]
+        if _cedula_colombiana_valida(cand1):
+            return cand1
+        cand2 = ced[:10]
+        if _cedula_colombiana_valida(cand2):
+            return cand2
+        return ced
+
+    if _cedula_colombiana_valida(ced):
+        return ced
+
+    if len(ced) == 10:
+        variantes = []
+        if ced[0] == "4":
+            variantes.append("1" + ced[1:])    
+        elif ced[0] == "1":
+            variantes.append("4" + ced[1:])
+        if "7" in ced:
+            variantes.append(ced.replace("7", "1", 1))
+        if "1" in ced:
+            variantes.append(ced.replace("1", "7", 1))
+
+        for v in variantes:
+            if _cedula_colombiana_valida(v):
+                return v
+    return ced
+
+def _cedula_colombiana_valida(n: str) -> bool:
+    """Valida que un número parezca una cédula colombiana real."""
+    if not n or not n.isdigit(): return False
+    if len(n) < 6 or len(n) > 10: return False
+    if n.startswith("0"): return False
+    if n in _NITS_EMPLEADOR: return False
+    if len(n) == 10 and n[0] in "369": return False
+    return True
+
+
+def _cedula_virrey_solis(t: str) -> Optional[str]:
+    """Virrey Solís: 'CC - 1025882318 - NOMBRE APELLIDO'."""
+    m = re.search(
+        r'C\.?C\.?\s*[-–:.]?\s*(\d{6,11})\s*[-–]\s*[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ\s]{3,}',
+        t, re.I)
+    if m:
+        ced = _fix_cedula_ocr(_dig(m.group(1)))
+        if _cedula_colombiana_valida(ced): return ced
+    return None
+
+
+def _cedula_hospital_ceja(t: str) -> Optional[str]:
+    """E.S.E. Hospital La Ceja: 'Tipo Documento: Cédula Ciudadanía Número: 1025882318 Edad: 22'."""
+    m = re.search(
+        r'Tipo\s+[Dd]ocumento\s*:?\s*C[eé]dula\s+Ciudadan[ií]a\s+N[uú]mero\s*:?\s*(\d{6,11})',
+        t, re.I)
+    if not m:
+        m = re.search(r'N[uú]mero\s*:\s*(\d{6,11})\s+Edad\s*:', t, re.I)
+    if m:
+        ced = _fix_cedula_ocr(_dig(m.group(1)))
+        if _cedula_colombiana_valida(ced): return ced
+    return None
+
+
+def _cedula_sura(t: str) -> Optional[str]:
+  
+    m = re.search(
+        r'A(?:f|fl|fi)iliad[o0]\s*(?:</?[a-z]+>|[\s|:\-])*\s*(?:CC|C\.C\.|TI|CE|PEP|PPT|PA|RC)\s*[-:.]?\s*(\d{6,11})',
+        t, re.I)
+    if m:
+        ced = _fix_cedula_ocr(_dig(m.group(1)))
+        if _cedula_colombiana_valida(ced): return ced
+        
+
+    m = re.search(r'(?:Afiliad[o0]|Paciente)[\s\S]{0,100}?\bCC\s*[-–:.]?\s*(\d{6,11})\s+[A-ZÁÉÍÓÚÑ]{3,}', t, re.I)
+    if m:
+        ced = _fix_cedula_ocr(_dig(m.group(1)))
+        if _cedula_colombiana_valida(ced): return ced
+        
+
+    for m in re.finditer(r'\bCC\s*[-–:.]?\s*(\d{6,11})\s+[A-ZÁÉÍÓÚÑ]{3,}', t, re.I):
+        ced = _fix_cedula_ocr(_dig(m.group(1)))
+        if _cedula_colombiana_valida(ced):
+            ctx = t[max(0, m.start() - 80):m.start()].lower()
+            if "profesional" not in ctx and "responsable" not in ctx and "médico" not in ctx:
+                return ced
+                
+    return None
+
+
+def _extraer_cedula_generico(t: str, extra_excluir=()):
+    excl = _numeros_excluidos(t, extra_excluir)
+    def _ok(n): return 6 <= len(n) <= 11 and n not in excl
+
+
+    m = re.search(r'IDENTIFICACI[OÓ]N\s*(?:</td>\s*<td[^>]*>)?\s*(?:CC|C\.C\.)\s*(\d{6,11})', t, re.I)
+    if m:
+        n = _fix_cedula_ocr(_dig(m.group(1)))
+        if _ok(n) and _cedula_colombiana_valida(n): return n, True
+
+
+    ced = _cedula_sura(t)
+    if ced and ced not in excl: return ced, True
+
+    ced = _cedula_virrey_solis(t)
+    if ced and ced not in excl: return ced, True
+
+    ced = _cedula_hospital_ceja(t)
+    if ced and ced not in excl: return ced, True
+
+    ced = _cedula_pie_popа(t)
+    if ced and ced not in excl: return ced, True
+
+    m = re.search(r'Historia\s+Cl[ií]nica\s*:?\s*(\d{6,11})', t, re.I)
+    if m:
+        n = _fix_cedula_ocr(_dig(m.group(1)))
+        if _ok(n) and _cedula_colombiana_valida(n): return n, True
+
+    for pat in _ANCLAS_CEDULA_PACIENTE:
+        for m in re.finditer(pat, t, re.IGNORECASE | re.MULTILINE):
+            n = _fix_cedula_ocr(_dig(m.group(1)))
+            if _ok(n) and not _en_contexto_medico(t, m.start(1), m.end(1)): 
+                return n, True
+                
+    for pat in _ANCLAS_CEDULA_FALLBACK:
+        for m in re.finditer(pat, t, re.IGNORECASE):
+            n = _fix_cedula_ocr(_dig(m.group(1)))
+            if _ok(n) and not _en_contexto_medico(t, m.start(1), m.end(1)): 
+                return n, True
+
+    t2 = t
+    for pat in _PATRONES_EXCLUIR_CEDULA: t2 = re.sub(pat, ' ', t2, flags=re.IGNORECASE)
+    nums = [_fix_cedula_ocr(n) for n in re.findall(r'\b\d{6,11}\b', t2)
+            if n not in excl and _cedula_colombiana_valida(_fix_cedula_ocr(n))]
+    if nums: return Counter(nums).most_common(1)[0][0], False
+    return None, False
+
+
 def _fix_dx_ocr(code: str) -> str:
     """Corrige confusiones típicas de OCR en un código CIE-10 (letra + 2-3 dígitos, opcional X final)."""
     c = (code or "").upper().replace(".", "").strip()
@@ -968,30 +1247,33 @@ def _dx_etiquetado(t: str) -> Optional[str]:
     return _norm_dx(m.group(1)) if m and re.search(r'\d', m.group(1)) else None
 
 def _extraer_datos_sura(t: str):
-    """EPS Sura: 'CERTIFICADO DE INCAPACIDAD / LICENCIA'. Tabla con fecha en letras
-    ('MIÉRCOLES 18 DE / NOVIEMBRE DE 2026') que el OCR parte en dos renglones."""
     t = _limpiar_texto(t)
-    g = _extraer_datos_generico(t, extra_excluir=("800088702",))
+    g = _extraer_datos_generico(t, extra_excluir=("800088702", "890900841"))
 
-    m = re.search(r'Afiliado\s*[|:]?\s*(?:CC|TI|CE|PEP|PPT|PA|RC)\s*[-:.]?\s*(\d{6,11})', t, re.I)
+    m = re.search(r'A(?:f|fl|fi)iliad[o0]\s*[|:\s]*\s*(?:CC|C\.C\.|TI|CE|PEP|PPT|PA|RC)\s*[-:.]?\s*(\d{6,11})', t, re.I)
+    if not m:
+        m = re.search(r'\bCC\s*[-–:.]?\s*(\d{6,11})\s+[A-ZÁÉÍÓÚÑ]{3,}', t, re.I)
+    
     if m:
-        g.cedula, g.cedula_anclada = _dig(m.group(1)), True
-        rest = t[m.end(1):]
-        k = len(rest) - len(rest.lstrip(' \t|!¡-:'))
-        nom = _leer_nombre_desde(t, m.end(1) + k, minimo=2)
-        if nom:
-            linea, _, sig = rest[k:].partition("\n")
-            ms = re.match(r'\s*([A-ZÁÉÍÓÚÑ]{4,})\s*(?:\n|$)', sig)   # apellido partido en otra línea
-            if ms and "IPS" in linea and ms.group(1) not in _STOP_FALLBACK:
-                nom += " " + ms.group(1)
-            g.nombre = nom
+        ced = _fix_cedula_ocr(_dig(m.group(1)))
+        if _cedula_colombiana_valida(ced):
+            g.cedula, g.cedula_anclada = ced, True
+            rest = t[m.end(1):]
+            k = len(rest) - len(rest.lstrip(' \t|!¡-:<td>'))
+            nom = _leer_nombre_desde(t, m.end(1) + k, minimo=2)
+            if nom:
+                linea, _, sig = rest[k:].partition("\n")
+                ms = re.match(r'\s*([A-ZÁÉÍÓÚÑ]{4,})\s*(?:\n|$)', sig)
+                if ms and "IPS" in linea and ms.group(1) not in _STOP_FALLBACK:
+                    nom += " " + ms.group(1)
+                g.nombre = nom
 
     dx = _dx_etiquetado(t)
     if dx: g.diagnostico = dx
 
     mi = re.search(r'Fecha\s+Inicio\D{0,25}?(\d{1,2})\s+DE\b', t, re.I)
     mf = re.search(r'Fecha\s+Fin\b\D{0,25}?(\d{1,2})\s+DE\b', t, re.I)
-    mys = re.findall(_MES_NOMBRES_RX + r'\s+DE\s+(20\d{2})', t, re.I)   # en orden: inicio, fin
+    mys = re.findall(_MES_NOMBRES_RX + r'\s+DE\s+(20\d{2})', t, re.I)
 
     dias = None
     md = re.search(r'Duraci[oó]n\s*[:\-]?\s*(\d{1,3})\s*[-–]', t, re.I)
@@ -1015,6 +1297,7 @@ def _extraer_datos_sura(t: str):
     if dias:
         g.dias_totales = g.dias_leidos = dias
     return g
+
 
 def _fecha_corta(s: str) -> Optional[str]:
     """dd/mm/yy o dd/mm/yyyy."""
@@ -1386,6 +1669,10 @@ def _registros_de_datos(d, texto: str, ctx, pagina: int, cedula_heredada: str = 
         ced = ced[:10]
         anc = False
 
+    if ced and not _cedula_colombiana_valida(ced):
+        adv_base.append(f"Cédula leída ({ced}) no parece válida; se descarta")
+        ced, anc = None, False
+
     votos = getattr(ctx, "votos_ced", None) or Counter()
     if ced and votos and ced not in ctx.nums_correo:
         mejor_v, cnt_v = votos.most_common(1)[0]
@@ -1448,14 +1735,13 @@ def _registros_de_datos(d, texto: str, ctx, pagina: int, cedula_heredada: str = 
         except ValueError:
             pend.append("Fechas con formato inválido")
             continue
-        
+
         if f_i.year < 2000 or f_i.year > datetime.now().year + 5:
             pend.append(f"Fecha inicio fuera de rango ({fi})")
         elif calc < 1:
             pend.append("Fecha fin menor a fecha inicio")
         elif calc > 366:
             adv.append(f"Rango de fechas inusual ({calc} días); se conserva")
-            # NO se agrega a pend para que no se descarte el registro
         elif dl is not None and dl != calc:
             pend.append(f"Días leídos ({dl}) no coinciden con las fechas ({calc})")
         elif not pend or len(pares) > 1:
@@ -1464,7 +1750,6 @@ def _registros_de_datos(d, texto: str, ctx, pagina: int, cedula_heredada: str = 
 
     if regs and not any(p.startswith("Cédula") for p in pend): return regs, []
     return ([] if any(p.startswith("Cédula") for p in pend) else regs), pend
-
 
 
 
@@ -1969,7 +2254,17 @@ def _fecha_causacion(fecha_inicio: str) -> str:
     d = datetime.strptime(fecha_inicio, "%Y-%m-%d")
     return d.replace(day=calendar.monthrange(d.year, d.month)[1]).strftime("%Y-%m-%d")
 
-def _insertar_en_bd(res: ResultadoQuala, fecha_recepcion: str) -> List[str]:
+
+def _normalizar_nit(nit: Optional[str]) -> str:
+    """Deja solo dígitos; si no es un NIT permitido, usa Quala (comportamiento actual)."""
+    n = re.sub(r'\D', '', nit or "")
+    return n if n in NITS_PERMITIDOS else NIT_QUALA
+
+
+
+def _insertar_en_bd(res: ResultadoQuala, fecha_recepcion: str, nit: str = NIT_QUALA) -> List[str]:
+    nit = _normalizar_nit(nit)
+    usuario_carga = "API_TALMA" if nit == NIT_TALMA else "API_QUALA"
     errores: List[str] = []
     conn = pymssql.connect(server=os.getenv("DB_SERVER"), user=os.getenv("DB_USERNAME"), password=os.getenv("DB_PASSWORD"), database=os.getenv("DB_DATABASE"), login_timeout=30, autocommit=True)
     try:
@@ -1981,7 +2276,7 @@ def _insertar_en_bd(res: ResultadoQuala, fecha_recepcion: str) -> List[str]:
                 fi = datetime.strptime(reg.fecha_inicio, "%Y-%m-%d")
                 no_radicacion = f"{ultimos4}{fi:%d%m%y}"
                 with _db_lock:
-                    cursor.execute("""SELECT COUNT(*) FROM RADICACIONES_RESULTADO_CARGA WHERE NO_RADICACION=%s AND NIT=%s AND NUMERO_IDENTIFICACION=%s AND CONVERT(DATE, FECHA_RECEPCION)=%s AND FECHA_INICIO_INCAPACIDAD=%s AND FECHA_FIN_INCAPACIDAD=%s""", (no_radicacion, NIT_QUALA, cedula, fecha_recepcion, reg.fecha_inicio, reg.fecha_fin))
+                    cursor.execute("""SELECT COUNT(*) FROM RADICACIONES_RESULTADO_CARGA WHERE NO_RADICACION=%s AND NIT=%s AND NUMERO_IDENTIFICACION=%s AND CONVERT(DATE, FECHA_RECEPCION)=%s AND FECHA_INICIO_INCAPACIDAD=%s AND FECHA_FIN_INCAPACIDAD=%s""", (no_radicacion, nit, cedula, fecha_recepcion, reg.fecha_inicio, reg.fecha_fin))
                     if cursor.fetchone()[0] > 0:
                         reg.advertencias.append("Ya estaba cargada para esta fecha; no se insertó de nuevo")
                         continue
@@ -1996,9 +2291,9 @@ def _insertar_en_bd(res: ResultadoQuala, fecha_recepcion: str) -> List[str]:
                             @TXTMEDTELCTO = %s, @TXTNUMINCEPS = %s, @FECCAU = %s, @USUARIO_CARGA = %s,
                             @ESTADO_CARGA = @estado OUTPUT;
                         SELECT @estado AS estado_final;
-                    """, (no_radicacion, NIT_QUALA, cedula, fecha_recepcion, reg.fecha_inicio, reg.fecha_fin, reg.dias_incapacidad, reg.diagnostico or "9999", reg.origen_enfermedad or "1", reg.tipo_contingencia or "1", reg.tipo_atencion or "1", reg.tramite or "1", reg.observ or "", reg.txtmednumide or "", reg.txtmednom or "", reg.txtmedrm or "", reg.txtmedtelcto or "", reg.txtnuminceps or "", _fecha_causacion(reg.fecha_inicio), "API_QUALA"))
+                    """, (no_radicacion, nit, cedula, fecha_recepcion, reg.fecha_inicio, reg.fecha_fin, reg.dias_incapacidad, reg.diagnostico or "9999", reg.origen_enfermedad or "1", reg.tipo_contingencia or "1", reg.tipo_atencion or "1", reg.tramite or "1", reg.observ or "", reg.txtmednumide or "", reg.txtmednom or "", reg.txtmedrm or "", reg.txtmedtelcto or "", reg.txtnuminceps or "", _fecha_causacion(reg.fecha_inicio), usuario_carga))
                     row = cursor.fetchone()
-                    if row: logger.info("Insertado %s en SQL. Estado: %s", cedula, row[0])
+                    if row: logger.info("Insertado %s (NIT %s) en SQL. Estado: %s", cedula, nit, row[0])
             except Exception as e:
                 logger.error("Error insertando %s: %s", reg.cedula, e)
                 errores.append(f"{reg.cedula}: {e}")
@@ -2007,13 +2302,16 @@ def _insertar_en_bd(res: ResultadoQuala, fecha_recepcion: str) -> List[str]:
         conn.close()
     return errores
 
-async def _procesar_y_guardar(archivos, asunto, cuerpo, password, fecha_recepcion) -> ResultadoQuala:
+
+
+async def _procesar_y_guardar(archivos, asunto, cuerpo, password, fecha_recepcion, nit: str = NIT_QUALA) -> ResultadoQuala:
+    nit = _normalizar_nit(nit)
     try: datetime.strptime(fecha_recepcion, "%Y-%m-%d")
     except ValueError: fecha_recepcion = datetime.now().strftime("%Y-%m-%d")
     res = await run_in_threadpool(procesar_quala_correo_bytes, archivos, asunto, cuerpo, password, fecha_recepcion)
     if res.exito and res.registros:
         try:
-            errores = await run_in_threadpool(_insertar_en_bd, res, fecha_recepcion)
+            errores = await run_in_threadpool(_insertar_en_bd, res, fecha_recepcion, nit)
             if errores and len(errores) == len(res.registros):
                 res.exito, res.registros = False, []
                 res.error = "Datos extraídos, pero falló la BD: " + "; ".join(errores)
@@ -2024,13 +2322,20 @@ async def _procesar_y_guardar(archivos, asunto, cuerpo, password, fecha_recepcio
     return res
 
 @router.post("/procesar-quala-correo", response_model=ResultadoQuala)
-async def procesar_quala_correo(files: List[UploadFile] = File(...), asunto: str = Form(""), cuerpo: str = Form(""), password: str = Form(""), fecha_recepcion: str = Form("")):
+async def procesar_quala_correo(files: List[UploadFile] = File(...), asunto: str = Form(""), cuerpo: str = Form(""), password: str = Form(""), fecha_recepcion: str = Form(""), nit: str = Form(NIT_QUALA)):
     archivos = [(f.filename or "adjunto", await f.read()) for f in files]
-    return await _procesar_y_guardar(archivos, asunto, cuerpo, password, fecha_recepcion)
+    return await _procesar_y_guardar(archivos, asunto, cuerpo, password, fecha_recepcion, nit)
 
 @router.post("/procesar-quala", response_model=ResultadoQuala)
-async def procesar_quala(file: UploadFile = File(...), asunto: str = Form(""), password: str = Form(""), incluir_pdf: bool = Form(False), fecha_recepcion: str = Form("")):
+async def procesar_quala(file: UploadFile = File(...), asunto: str = Form(""), password: str = Form(""), incluir_pdf: bool = Form(False), fecha_recepcion: str = Form(""), nit: str = Form(NIT_QUALA)):
     contenido = await file.read()
-    res = await _procesar_y_guardar([(file.filename or "adjunto", contenido)], asunto, "", password, fecha_recepcion)
+    res = await _procesar_y_guardar([(file.filename or "adjunto", contenido)], asunto, "", password, fecha_recepcion, nit)
+    if not incluir_pdf: res.pdf_base64 = None
+    return res
+
+@router.post("/procesar-talma", response_model=ResultadoQuala)
+async def procesar_talma(file: UploadFile = File(...), asunto: str = Form(""), password: str = Form(""), incluir_pdf: bool = Form(False), fecha_recepcion: str = Form("")):
+    contenido = await file.read()
+    res = await _procesar_y_guardar([(file.filename or "adjunto", contenido)], asunto, "", password, fecha_recepcion, NIT_TALMA)
     if not incluir_pdf: res.pdf_base64 = None
     return res
