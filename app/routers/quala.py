@@ -570,35 +570,50 @@ def _normalizar_fecha(fecha_str: str) -> Optional[str]:
 def _limpiar_texto(t: str) -> str:
     t = re.sub(r'</?[A-Za-z][^<>\n]{0,100}>', ' ', t or "")
     t = unicodedata.normalize("NFC", t).replace("\xa0", " ")
-    t = re.sub(r'(?m)^\s*\d{1,2}\s*(?:AM|PM)\s*\d{4,6}\s*$', '', t) 
-    t = re.sub(r'(?:\d{1,2}\s*(?:AM|PM)\s*\d{4,6}\s*){3,}', ' ', t) 
+    # Fecha/hora de impresión del documento: no es fecha de incapacidad
+    t = re.sub(r'(?i)(?:Fecha\s+Imp\.?|Impreso\s+el|Fecha\s+de\s+impresi[oó]n)\s*:?\s*'
+               r'\d{1,2}[/\-]\d{1,2}[/\-]\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?\s*m\.?)?)?', ' ', t)
+    t = re.sub(r'(?m)^\s*\d{1,2}\s*(?:AM|PM)\s*\d{4,6}\s*$', '', t)
+    t = re.sub(r'(?:\d{1,2}\s*(?:AM|PM)\s*\d{4,6}\s*){3,}', ' ', t)
     t = re.sub(r'[ \t]+', ' ', t)
     t = re.sub(r'(?<![\d/\-:.,])(\d{1,3}) (?=\d{3}(?![\d/\-:]))', r'\1', t)
     return t
 
-_MESES = {'ene': 1, 'enero': 1, 'feb': 2, 'febrero': 2, 'mar': 3, 'marzo': 3, 'abr': 4, 'abril': 4, 'may': 5, 'mayo': 5, 'jun': 6, 'junio': 6, 'jul': 7, 'julio': 7, 'ago': 8, 'agosto': 8, 'sep': 9, 'sept': 9, 'septiembre': 9, 'set': 9, 'oct': 10, 'octubre': 10, 'nov': 11, 'noviembre': 11, 'dic': 12, 'diciembre': 12}
+_MESES = {'ene': 1, 'ener': 1, 'enero': 1, 'feb': 2, 'febrer': 2, 'febrero': 2,
+          'mar': 3, 'marz': 3, 'marzo': 3, 'abr': 4, 'abri': 4, 'abril': 4,
+          'may': 5, 'mayo': 5, 'jun': 6, 'juni': 6, 'junio': 6,
+          'jul': 7, 'juli': 7, 'julio': 7, 'ago': 8, 'agost': 8, 'agosto': 8,
+          'sep': 9, 'sept': 9, 'set': 9, 'septiemb': 9, 'septiembre': 9,
+          'oct': 10, 'octubr': 10, 'octubre': 10, 'nov': 11, 'noviemb': 11, 'noviembre': 11,
+          'dic': 12, 'diciemb': 12, 'diciembre': 12}
 _MES_RX = "|".join(sorted(_MESES, key=len, reverse=True))
 _DIA_SEM = r'(?:(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)[,\s]+)?'
-_FECHA_ANY = (r'(?<!\d)' + _DIA_SEM + r'(?:\d{4}[/\-]\d{1,2}[/\-]\d{1,2}|\d{1,2}[/\-.]\d{1,2}[/\-.]\d{4}|\d{1,2}[\s/\-]*(?:de\s+)?(?:' + _MES_RX + r')\.?[\s/\-]*(?:de\s+)?\d{4})(?!\d)')
+_FECHA_ANY = (r'(?<!\d)' + _DIA_SEM + r'(?:\d{4}[/\-]\d{1,2}[/\-]\d{1,2}|\d{1,2}[/\-.]\d{1,2}[/\-.]\d{4}|'
+              r'\d{1,2}[\s/\-–—]*(?:de\s+)?(?:' + _MES_RX + r')\.?[\s/\-–—]*(?:de\s+)?\d{4})(?!\d)')
+
+
+def _mes_num(txt: str) -> Optional[int]:
+    s = _sin_acentos((txt or "").lower()).strip(". ")
+    return _MESES.get(s) or _MESES.get(s[:3])
+
 
 def _parse_fecha(s: str) -> Optional[str]:
     s = re.sub(r'^[^\d]+', '', (s or '').strip())
     try:
         m = re.match(r'(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})', s)
-        if m: y, mo, d = m.groups()
+        if m:
+            y, mo, d = m.groups()
         else:
             m = re.match(r'(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})', s)
-            if m: d, mo, y = m.groups()
+            if m:
+                d, mo, y = m.groups()
             else:
-                m = re.match(r'(\d{1,2})[\s/\-]*(?:de\s+)?([A-Za-zñ]+)\.?[\s/\-]*(?:de\s+)?(\d{4})', s, re.I)
+                m = re.match(r'(\d{1,2})[\s/\-–—]*(?:de\s+)?([A-Za-zñ]+)\.?[\s/\-–—]*(?:de\s+)?(\d{4})', s, re.I)
                 d, mes, y = m.groups()
-                mo = _MESES[mes.lower()]
+                mo = _mes_num(mes)
         return datetime(int(y), int(mo), int(d)).strftime("%Y-%m-%d")
-    except Exception: return None
-
-
-
-    # ---------------------------------------------------------------------
+    except Exception:
+        return None
 # Abreviaturas truncadas por OCR (NOVIEMB..., DICIEMB...)
 # ---------------------------------------------------------------------
 _MESES.update({
@@ -1029,12 +1044,6 @@ def _numeros_excluidos(t: str, extra=()) -> set:
     return ex
 
 def _cedula_linea_paciente(t: str) -> Optional[str]:
-    """Anclas fuertes del paciente (nunca del médico):
-       'Identificación: CC N APELLIDOS NOMBRES'   (Hospital R. Orejuela)
-       'Cédula_Ciudadanía Número: N'              (Christus)
-       'Identificación: N Sexo'                   (CAFAM / Christus historia)
-       'Paciente: NOMBRE ... Identificación: CC N' (IPS Medic / Nueva EPS)
-       'Afiliado CC - N NOMBRE'                   (SURA)"""
     NOMBRE = r'(?-i:[A-ZÁÉÍÓÚÑ]{3,}(?:[ \t]+[A-ZÁÉÍÓÚÑ]{3,}){1,4})'
     TD = r'(?:CC|TI|CE|PEP|PPT)'
     pats = [
@@ -1043,6 +1052,7 @@ def _cedula_linea_paciente(t: str) -> Optional[str]:
         r'Identificaci[oó]n\s*:?\s*(\d{7,11})\s+Sexo',
         r'Paciente\s*:\s*' + NOMBRE + r'[ \t]+[^\n]{0,25}?\b' + TD + r'\s*[-:.]?\s*(\d{6,11})',
         r'A(?:f|fl|fi)iliad[o0]\s*[|:\-]?\s*' + TD + r'\s*[-:.]?\s*(\d{6,11})[ \t]+' + NOMBRE,
+        r'PACIENTE\s*:\s*' + NOMBRE + r'\s*\(\s*(\d{6,11})\s*\)',          # Santa Bárbara pág. 2
     ]
     c = Counter()
     for p in pats:
@@ -1051,6 +1061,78 @@ def _cedula_linea_paciente(t: str) -> Optional[str]:
             if _cedula_colombiana_valida(n):
                 c[n] += 1
     return c.most_common(1)[0][0] if c else None
+
+def _es_gomedisys(t: str) -> bool:
+    return bool(re.search(r'Raz.n\s+principal[\s\S]{0,250}Fecha\s+de\s+inicio[\s\S]{0,150}Fecha\s+hasta', t or "", re.I))
+
+
+def _extraer_datos_gomedisys(t: str):
+    """Incapacidad Gomedisys (Clínica Santa Bárbara / Comfenalco): etiquetas a la izquierda, valores a la derecha,
+    fechas tipo '01 – dic. - 2026'."""
+    t = _limpiar_texto(t)
+    g = _extraer_datos_generico(t)
+
+    # Cédula del paciente (nunca la de la médica que firma)
+    cands = []
+    for pat in (r'Identificaci[oó]n\s*:?\s*C\.?C\.?\s*[-:.]?\s*(\d{6,11})',
+                r'PACIENTE\s*:\s*[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ ]{4,70}?\(\s*(\d{6,11})\s*\)'):
+        for m in re.finditer(pat, t, re.I):
+            n = _fix_cedula_ocr(_dig(m.group(1)))
+            if _cedula_colombiana_valida(n):
+                cands.append(n)
+    if cands:
+        g.cedula, g.cedula_anclada = Counter(cands).most_common(1)[0][0], True
+
+    # Nombre
+    m = re.search(r'PACIENTE\s*:\s*' + _NOMBRE_RX + r'\s*\(', t) or re.search(_NOMBRE_RX + r'\s+ADMISI[OÓ]N\s+No', t)
+    if m:
+        g.nombre = " ".join(m.group(1).split())
+
+    # Fechas
+    fi = ff = None
+    mi = re.search(r'Fecha\s+de\s+inicio\W{0,6}(' + _FECHA_ANY + r')', t, re.I)
+    mf = re.search(r'Fecha\s+hasta\W{0,6}(' + _FECHA_ANY + r')', t, re.I)
+    if mi: fi = _parse_fecha(mi.group(1))
+    if mf: ff = _parse_fecha(mf.group(1))
+
+    i = re.search(r'Fecha\s+de\s+inicio', t, re.I)
+    zona = t[i.start(): i.start() + 300] if i else t
+    if not (fi and ff):
+        fs = []
+        for x in re.finditer(_FECHA_ANY, zona, re.I):
+            f = _parse_fecha(x.group(0))
+            if f and f not in fs:
+                fs.append(f)
+        if len(fs) >= 2:
+            fi, ff = sorted(fs[:2])
+    if fi and ff:
+        g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+        g.pares_inferidos = False
+
+    # Días
+    md = re.search(r'D[ií]as\s*:?\s*(\d{1,3})\b', zona, re.I)
+    dias = int(md.group(1)) if md else None
+    if dias and 1 <= dias <= 365:
+        g.dias_totales = g.dias_leidos = dias
+    elif fi and ff:
+        g.dias_totales, g.dias_leidos = _dias_entre(fi, ff), None
+
+    # Diagnóstico
+    mx = re.search(r'Diagn[oó]stico\s+principal\W{0,5}([A-TV-Z][0-9OIl]{2,3}[A-Z0-9]?)(?![A-Za-z0-9])', t, re.I)
+    if mx and re.search(r'\d', mx.group(1)):
+        g.diagnostico = _norm_dx(mx.group(1))
+    return g
+
+
+def _extraer_datos_cached(t: str):
+    """ÚNICA definición: borra las otras dos."""
+    k = _h(t)
+    v = _extr_cache.get(k)
+    if v is None:
+        tt = _neutralizar_titulo_licencia(t or "")
+        v = _extraer_datos_gomedisys(tt) if _es_gomedisys(tt) else _extraer_datos(tt)
+        _cache_put(_extr_cache, k, v)
+    return v
 
 def _extraer_cedula_generico(t: str, extra_excluir=()):
     excl = _numeros_excluidos(t, extra_excluir)
@@ -1561,33 +1643,61 @@ def _extraer_datos_sura(t: str):
     dx = _dx_etiquetado(t)
     if dx: g.diagnostico = dx
 
-    mi = re.search(r'Fecha\s+Inicio\D{0,25}?(\d{1,2})\s+DE\b', t, re.I)
-    mf = re.search(r'Fecha\s+Fin\b\D{0,25}?(\d{1,2})\s+DE\b', t, re.I)
-    mys = re.findall(_MES_NOMBRES_RX + r'\s+DE\s+(20\d{2})', t, re.I)
-
+    # ---------------- Duración ----------------
     dias = None
-    md = re.search(r'Duraci[oó]n\s*[:\-]?\s*(\d{1,3})\s*[-–]', t, re.I)
-    if md: dias = int(md.group(1))
+    md = re.search(r'Duraci[oó]n\D{0,12}?(\d{1,3})\s*[-–]', t, re.I)
+    if md:
+        dias = int(md.group(1))
     else:
-        md = re.search(r'Duraci[oó]n\D{0,10}(' + _NUM_PALABRA_RX + r')\b', t, re.I)
+        md = re.search(r'Duraci[oó]n\D{0,12}?(' + _NUM_PALABRA_RX + r')\b', t, re.I) or \
+             re.search(r'\b\d{1,2}\s*[-–]\s*(' + _NUM_PALABRA_RX + r')\b', t, re.I)
         if md: dias = _NUM_PALABRA.get(md.group(1).upper())
 
-    fi = ff = None
-    if mys and (mi or mf):
-        mes_i, y_i = mys[0]
-        mes_f, y_f = mys[1] if len(mys) > 1 else mys[0]
-        if mi: fi = _fecha_dmy(mi.group(1), mes_i, y_i)
-        if mf: ff = _fecha_dmy(mf.group(1), mes_f, y_f)
-        try:
-            if fi and not ff and dias: ff = (datetime.strptime(fi, "%Y-%m-%d") + timedelta(days=dias - 1)).strftime("%Y-%m-%d")
-            if ff and not fi and dias: fi = (datetime.strptime(ff, "%Y-%m-%d") - timedelta(days=dias - 1)).strftime("%Y-%m-%d")
-        except Exception: pass
+    # ---------------- Fechas ----------------
+    def _n(s):
+        try: return int(s.upper().replace("O", "0").replace("I", "1").replace("L", "1"))
+        except Exception: return None
+
+    def _dmy(d, mes, y):
+        try: return datetime(int(y), _mes_num(mes), _n(d)).strftime("%Y-%m-%d")
+        except Exception: return None
+
+    def _tras(lbl):
+        mm = re.search(lbl + r'\D{0,30}?([0-9OIl]{1,2})\s+DE\s+(' + _MES_RX + r')[A-Za-z]*\.?\s+DE\s+(20\d{2})', t, re.I)
+        return _dmy(*mm.groups()) if mm else None
+
+    fi, ff = _tras(r'Fecha\s+Inicio'), _tras(r'Fecha\s+Fin\b')
+
+    if not (fi and ff):   # celda partida: "JUEVES 03 DE" ... "DICIEMBRE DE 2026"
+        mi = re.search(r'Fecha\s+Inicio\D{0,30}?([0-9OIl]{1,2})\s+DE\b', t, re.I)
+        mf = re.search(r'Fecha\s+Fin\b\D{0,30}?([0-9OIl]{1,2})\s+DE\b', t, re.I)
+        mys = re.findall(r'\b(' + _MES_RX + r')[A-Za-z]*\s+DE\s+(20\d{2})', t, re.I)
+        if mys and (mi or mf):
+            mes_i, y_i = mys[0]
+            mes_f, y_f = mys[1] if len(mys) > 1 else mys[0]
+            fi = fi or (_dmy(mi.group(1), mes_i, y_i) if mi else None)
+            ff = ff or (_dmy(mf.group(1), mes_f, y_f) if mf else None)
+
+    if not (fi and ff):   # último respaldo: primeras dos fechas largas del documento
+        largas = []
+        for mm in re.finditer(r'([0-9OIl]{1,2})\s+DE\s+(' + _MES_RX + r')[A-Za-z]*\.?\s+DE\s+(20\d{2})', t, re.I):
+            f = _dmy(*mm.groups())
+            if f and f not in largas: largas.append(f)
+        if len(largas) >= 2:
+            fi, ff = fi or largas[0], ff or largas[1]
+
+    try:
+        if fi and not ff and dias: ff = (datetime.strptime(fi, "%Y-%m-%d") + timedelta(days=dias - 1)).strftime("%Y-%m-%d")
+        if ff and not fi and dias: fi = (datetime.strptime(ff, "%Y-%m-%d") - timedelta(days=dias - 1)).strftime("%Y-%m-%d")
+    except Exception:
+        pass
+
     if fi and ff:
         g.fecha_inicio, g.fecha_fin, g.pares = fi, ff, [(fi, ff)]
+        g.pares_inferidos = False
     if dias:
         g.dias_totales = g.dias_leidos = dias
 
- 
     if not ced_anclada:
         g.cedula, g.cedula_anclada = None, False
     return g
@@ -2371,11 +2481,25 @@ def _cedula_correo(asunto: str, cuerpo: str) -> Optional[str]:
     cands -= _NITS_EMPLEADOR
     return cands.pop() if len(cands) == 1 else None
 
-def _pares_correo(cuerpo: str):
+def _pares_correo(cuerpo: str, asunto: str = "", ref: Optional[datetime] = None):
     pares = []
     for m in re.finditer(r'Del?\s+(' + _FECHA_ANY + r')\s*[,\-–]?\s*(?:al|hasta|a)\s+(' + _FECHA_ANY + r')', cuerpo or "", re.I):
         a, b = _parse_fecha(m.group(1)), _parse_fecha(m.group(2))
         if a and b and (a, b) not in pares: pares.append((a, b))
+    if not pares and asunto:
+        hoy = ref or datetime.now()
+        for m in re.finditer(r'(?<!\d)(\d{1,2})\s*(?:-|–|al)\s*(\d{1,2})\s*(' + _MES_RX + r')(?![A-Za-z])', asunto, re.I):
+            mes = _mes_num(m.group(3))
+            if not mes: continue
+            try:
+                a = datetime(hoy.year, mes, int(m.group(1)))
+                b = datetime(hoy.year, mes, int(m.group(2)))
+            except ValueError:
+                continue
+            if a > hoy + timedelta(days=31):
+                a, b = a.replace(year=a.year - 1), b.replace(year=b.year - 1)
+            par = (a.strftime("%Y-%m-%d"), b.strftime("%Y-%m-%d"))
+            if b >= a and par not in pares: pares.append(par)
     return pares
 
 def _ref(fecha_recepcion) -> datetime:
@@ -2425,16 +2549,36 @@ def _cobertura_imagen(page) -> float:
 
 
 def _pagina_en_blanco(page) -> bool:
-    """True si no hay texto real ni tinta (hoja en blanco, solo ruido de escáner o marca de agua clara)."""
+    """Blanco = casi sin tinta RELATIVA al color del papel (una foto clara ya no se descarta)."""
     try:
         if len((page.get_text("text") or "").strip()) > 60: return False
-        pix = page.get_pixmap(dpi=40, colorspace=fitz.csGRAY)
-        data = pix.samples
+        pix = page.get_pixmap(dpi=72, colorspace=fitz.csGRAY)
+        data = bytes(pix.samples)
         if not data: return True
-        oscuros = len(data.translate(None, bytes(range(170, 256))))
+        muestra = sorted(data[::11])
+        papel = muestra[int(len(muestra) * 0.7)]       # percentil 70 ≈ color del papel
+        umbral = max(1, papel - 45)
+        oscuros = len(data.translate(None, bytes(range(umbral, 256))))
         return oscuros / len(data) < 0.004
     except Exception:
         return False
+
+
+def _rotacion_necesaria(img, deadline: float = None) -> int:
+    chico = img.copy()
+    chico.thumbnail((1100, 1100))
+    s0 = _score_rot(chico, 0, deadline)
+    if s0 >= 25:
+        return 0
+    sc = {0: s0}
+    for r in (90, 270, 180):
+        sc[r] = _score_rot(chico, r, deadline)
+        if sc[r] >= 25:
+            break
+    mejor = max(sc, key=lambda r: sc[r])
+    if mejor != 0 and sc[mejor] < max(4, sc[0] * 1.5):   # antes 6
+        return 0
+    return mejor
 
 
 def _leer_pagina(page, t_soft: float, t_hard: float, rapido: bool = False):
