@@ -31,10 +31,10 @@ os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 import pytesseract  
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
-_WIN_TESS = r'C:\Users\dell\AppData\Local\Tesseract-OCR\tesseract.exe'
+_WIN_TESS = r'C:\Users\Public\Tesseract-OCR\tesseract.exe'
 if os.name == "nt" and os.path.exists(_WIN_TESS):
     pytesseract.pytesseract.tesseract_cmd = _WIN_TESS
-    os.environ.setdefault('TESSDATA_PREFIX', r'C:\Users\dell\AppData\Local\Tesseract-OCR\tessdata')
+    os.environ.setdefault('TESSDATA_PREFIX', r'C:\Users\Public\Tesseract-OCR\tessdata')
 
 try:
     import pymupdf as fitz
@@ -2923,7 +2923,8 @@ def procesar_quala_correo_bytes(archivos, asunto: str = "", cuerpo: str = "", pa
             elif pend:
                 pend_all.append("documento completo: " + "; ".join(pend))
 
-        candidatos = [(r, sc) for (r, sc) in candidatos if r.cedula not in _meds]
+        candidatos = _incapacidad_en_triage(doc, todos_textos, ctx) or candidatos
+        candidatos = _corregir_cedulas(doc, candidatos, ctx)
         items_dd = _deduplicar(candidatos)
         regs = [r for r, _ in items_dd]
         pdf_final = doc.tobytes(garbage=3, deflate=True)
@@ -3041,6 +3042,177 @@ def _fechas_texto_natural(t: str) -> List[Tuple[str, str]]:
         if fi and ff:
             pares.append((fi, ff))
     return pares
+
+
+
+# Números que NUNCA son la cédula del paciente (médico, habilitación, NIT)
+_RX_NO_PACIENTE = [
+    r'Habilitaci[oó]n\s*:?[^\n]{0,70}?(?:\n\s*)?(\d{9,12})',
+    r'\bNIT\W{0,5}(\d{8,11})',
+    r'\bC\.?C\b\W{0,3}(\d{7,11})\s*\n\s*(?:N\S{0,2}\s*de\s+registro|Reg|M[EÉ]DIC)',
+    r'\bR\.?\s?M\b\.?\s*:?\s*(\d{7,11})',
+    r'\bREGISTRO\b\.?\s*:?\s*(\d{7,11})',
+    r'Registro\s+M[eé]dico[^\n]{0,40}?\bCC\W{0,3}(\d{7,11})',
+    r'Usua\w{0,3}\s*:\s*(\d{7,11})\s*-',
+    r'C[eé]dula\s+de\s+Ciudadan[ií]a\s*(\d{7,11})\s*\n\s*M[EÉ]DIC',
+    r'Profesional[^\n]{0,80}?\bCC\b\s*\n?\s*(\d{7,11})',
+    r'\bReg\b\.?\s*:?\s*(\d{7,11})',
+    r'\bDocumento\W{0,4}CC\W{0,4}(\d{7,11})\s*\n\s*Reg',
+    r'Registro\s+Profesional\s*:?\s*(\d{7,11})',
+    r'Identificaci[oó]n\s*:?\s*(\d{7,11})\s+Registro',
+    r'Usuario\s*:\s*(\d{7,11})',
+]
+
+# Números con etiqueta de paciente (peso alto)
+_RX_SI_PACIENTE = [
+    r'(?<!de )\bDocumento\s*:?\s*(?:C\.?C\.?)?\s*[-:.]?\s*(\d{6,10})(?!\d)',
+    r'N[uú]mero\s+(?:de\s+)?documento\W{0,5}(\d{6,10})(?!\d)',
+    r'(?:Cotizante|Paciente|Afiliado)\s*:?\s*C\.?C\.?\W{0,3}(\d{6,10})(?!\d)',
+    r'\bHISTORIA\s*:\s*(\d{6,10})(?!\d)',
+    r'Historia\s+Cl[ií]nica\W{0,4}(\d{7,10})(?!\d)',
+]
+
+_RX_DIAS_TRIAGE = re.compile(
+    r'(?:CIDAD|[EÉ]DICA)\s*(?:M[EÉ]DICA\s*)?(?:POR|DE)\s*\(?\s*(\d{1,2})\s*\)?\s*D[IÍ]AS', re.I)
+
+
+
+def _releer_sin_sombras(page) -> str:
+    """Lectura con el fondo normalizado, para fotos con sombras y marcas de lapicero."""
+    import cv2
+    import numpy as np
+    pix = page.get_pixmap(dpi=200)
+    g = np.array(Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L"))
+    g = g[:g.shape[0] // 2]                        # el plan está en la mitad superior
+    n = cv2.divide(g, cv2.GaussianBlur(g, (0, 0), 31), scale=240)
+    return pytesseract.image_to_string(Image.fromarray(n), lang="spa+eng",
+                                       config="--oem 1 --psm 6", timeout=_OCR_TIMEOUT) or ""
+
+
+def _incapacidad_en_triage(doc, textos: List[str], ctx):
+    """Une todas las páginas: el paciente está en una y los días en otra."""
+    full = "\n".join(t for t in textos if t)
+    if not re.search(r'HCRPTr|No\.?\s*Triage|Fecha\s+del\s+Triage|DE\s*TRIAGE', full, re.I):
+        return []
+    md = _RX_DIAS_TRIAGE.search(full)
+    for i in range(min(len(doc), 4)):
+        if md: break
+        md = _RX_DIAS_TRIAGE.search(_releer_sin_sombras(doc[i]))
+    mf = re.search(r'Fecha\s+del\s+Triage\W{0,5}(\d{1,2}/\d{1,2}/\d{4})', full, re.I)
+    mc = re.search(r'\bDocumento\s*:?\s*(\d{6,10})(?!\d)', full, re.I)
+    if not (md and mf and mc):
+        return []
+    dias, fi = int(md.group(1)), _parse_fecha(mf.group(1))
+    if not fi or not 1 <= dias <= 30:
+        return []
+    ff = (datetime.strptime(fi, "%Y-%m-%d") + timedelta(days=dias - 1)).strftime("%Y-%m-%d")
+
+    mn = re.search(r'Paciente\s*:\s*([A-ZÁÉÍÓÚÑ ]{8,60}?)\s+Edad', full)
+    mx = re.search(r'Impresi[oó]n\s+Diagn[oó]stic[oa]\s*1\s*:?\s*([A-Z0]\d{2}[0-9X]?)', full, re.I)
+    dx = mx.group(1).upper() if mx else "9999"
+    if dx.startswith("0"):                      # el OCR lee la letra O como cero
+        dx = "O" + dx[1:]
+
+    reg = RegistroQuala(
+        cedula=mc.group(1), nombre=" ".join(mn.group(1).split()) if mn else None,
+        fecha_inicio=fi, fecha_fin=ff, dias_incapacidad=dias, diagnostico=dx,
+        advertencias=["Incapacidad tomada de un reporte de triage, no de un certificado: verificar",
+                      "Fecha de inicio tomada de la fecha del triage"],
+        paginas=list(range(len(textos))))
+    return [(reg, 1)]
+
+def _votar_cedula(lecturas: List[str]) -> Tuple[Optional[str], bool, set]:
+    """Vota la cédula entre varias lecturas OCR de la misma página.
+    Devuelve (cedula, confiable, numeros_que_no_son_del_paciente)."""
+    excl = set(_NITS_EMPLEADOR) | _CEDULAS_MEDICOS_EXPLICITAS
+    for t in lecturas:
+        for p in _RX_NO_PACIENTE:
+            excl.update(m.group(1) for m in re.finditer(p, t, re.I))
+
+    puntos, veces = Counter(), Counter()
+    for t in lecturas:
+        vistos = {}
+        # Sin etiqueta: solo cédulas de 10 dígitos que empiezan por 1
+        for n in re.findall(r'(?<![\d.,/\-])1\d{9}(?![\d.,/\-])', t):
+            vistos[n] = 1
+        for p in _RX_SI_PACIENTE:
+            for m in re.finditer(p, t, re.I):
+                vistos[m.group(1)] = 5
+        for n, peso in vistos.items():
+            if n not in excl:
+                puntos[n] += peso
+                veces[n] += 1
+
+    if not puntos:
+        return None, False, excl
+    orden = puntos.most_common(2)
+    ced = orden[0][0]
+    empate = len(orden) > 1 and orden[1][1] == orden[0][1]
+    return ced, veces[ced] >= 2 and not empate, excl
+
+
+def _lecturas_cedula(page) -> List[str]:
+    """Tres lecturas a 300 dpi. psm 4 y 11 recuperan celdas de tablas que psm 6 pierde."""
+    pix = page.get_pixmap(dpi=300)
+    g = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L")
+    g = ImageOps.autocontrast(g, cutoff=2)
+    out = []
+    for psm in (4, 6, 11):
+        try:
+            out.append(pytesseract.image_to_string(
+                g, lang="spa+eng", config=f"--oem 1 --psm {psm}", timeout=_OCR_TIMEOUT) or "")
+        except Exception as e:
+            logger.warning("Verificación de cédula falló (psm %s): %s", psm, e)
+    return out
+
+
+def _corregir_cedulas(doc, candidatos, ctx):
+    cache, salida = {}, []
+    for reg, sc in candidatos:
+        lecturas = []
+        for p in reg.paginas[:2]:
+            if p not in cache:
+                cache[p] = _lecturas_cedula(doc[p])
+            lecturas += cache[p]
+        ced, confiable, excl = _votar_cedula(lecturas)
+
+        if reg.cedula in ctx.nums_correo:
+            pass                                   # el correo confirma la cédula
+        elif ced and confiable:
+            if ced != reg.cedula:
+                reg.advertencias.append(f"Cédula corregida por verificación ({reg.cedula}→{ced})")
+                reg.cedula = ced
+        elif reg.cedula in excl:
+            logger.warning("Registro descartado: %s no es cédula de paciente", reg.cedula)
+            reg.advertencias.append("Cédula del paciente no legible")
+            continue
+        else:
+            reg.advertencias.append(f"Cédula {reg.cedula} sin confirmar: revisar")
+        salida.append((reg, sc))
+    return salida
+
+
+# --- Falsa LICENCIA MATERNIDAD (título genérico de Nueva EPS) --------
+# La última definición de _clasificar y _extraer_datos_cached había perdido
+# la neutralización del título y el extractor Gomedisys.
+_clasificar_base = _clasificar
+
+
+def _clasificar(texto: str, asunto: str):
+    return _clasificar_base(_neutralizar_titulo_licencia(texto), asunto)
+
+
+def _extraer_datos_cached(t: str):
+    k = _h(t)
+    v = _extr_cache.get(k)
+    if v is None:
+        tt = _neutralizar_titulo_licencia(t or "")
+        v = _extraer_datos_gomedisys(tt) if _es_gomedisys(tt) else _extraer_datos(tt)
+        _cache_put(_extr_cache, k, v)
+    return v
+
+
+
 
 def _fecha_causacion(fecha_inicio: str) -> str:
     d = datetime.strptime(fecha_inicio, "%Y-%m-%d")
